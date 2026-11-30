@@ -45,6 +45,22 @@ struct PopoverRootView: View {
             }
         }
         .frame(width: 340)
+        // 诊断用：记录弹窗窗口挂上屏幕时的真实 frame，排查偶发的空白弹窗。
+        .background(PopoverWindowProbe(isBootstrapped: appState.hasBootstrapped))
+        .onAppear {
+            AppLog.info(.app, "[popover] content appeared bootstrapped=\(appState.hasBootstrapped)")
+            // MenuBarExtra 的窗口会被复用，第二次打开未必再触发 viewDidMoveToWindow，
+            // 所以每次出现都主动抓一次窗口快照，并在一小段延迟后再抓一次，
+            // 覆盖打开动画结束后才稳定下来的 frame。
+            PopoverWindowProbe.logWindows("appear")
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(400))
+                PopoverWindowProbe.logWindows("appear+0.4s")
+            }
+        }
+        .onDisappear {
+            AppLog.info(.app, "[popover] content disappeared")
+        }
         // 转圈由 appState.isRefreshing 统一驱动:无论刷新从哪个入口发起
         // (点击刷新按钮、⌘R 全局快捷键),只要整体刷新真正开始,按钮就转一圈。
         .onChange(of: appState.isRefreshing) { _, refreshing in
@@ -950,5 +966,80 @@ private struct RecentConversationRow: View {
         }
         let prefix = timing.usesEstimatedSpeed(includingEstimated: includingEstimated) ? "≈" : ""
         return "\(prefix)\(Int(speed.rounded()))"
+    }
+}
+
+// MARK: - 诊断窗口探针
+
+/// 只写日志、不参与布局的背景视图：记录 Popover 窗口挂上屏幕时的真实 frame。
+/// 用于排查偶发的空白弹窗——对比窗口出现时间和内容 `onAppear` 时间，
+/// 能区分「窗口先出现、内容后渲染」和「内容根本没渲染」。
+private struct PopoverWindowProbe: NSViewRepresentable {
+    let isBootstrapped: Bool
+
+    /// 每次弹窗出现时记录当前进程内可见窗口的 frame 与层级，一行一个窗口。
+    @MainActor
+    static func logWindows(_ event: String) {
+        for window in NSApp.windows where window.isVisible {
+            let frame = window.frame
+            AppLog.info(.app, """
+                [popover] \(event) type=\(type(of: window)) \
+                frame=\(Int(frame.width))x\(Int(frame.height)) \
+                at=(\(Int(frame.minX)),\(Int(frame.minY))) \
+                level=\(window.level.rawValue) key=\(window.isKeyWindow) alpha=\(window.alphaValue)
+                """)
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView { ProbeView(frame: .zero) }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.isBootstrapped = isBootstrapped
+    }
+
+    final class ProbeView: NSView {
+        var isBootstrapped = false
+        private var reportedFrames = 0
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else {
+                // 窗口关闭后重置，下次打开再记。
+                reportedFrames = 0
+                return
+            }
+            report(window, phase: "attach")
+            DispatchQueue.main.async { [weak self, weak window] in
+                MainActor.assumeIsolated {
+                    guard let self, let window else { return }
+                    self.report(window, phase: "next-frame")
+                }
+            }
+        }
+
+        /// 不接收点击，避免背景视图挡住 Popover 里的按钮。
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        private func report(_ window: NSWindow, phase: String) {
+            guard reportedFrames < 2 else { return }
+            reportedFrames += 1
+            let frame = window.frame
+            AppLog.info(.app, """
+                [popover] window \(phase) \
+                frame=\(Int(frame.width))x\(Int(frame.height)) \
+                at=(\(Int(frame.minX)),\(Int(frame.minY))) \
+                level=\(window.level.rawValue) visible=\(window.isVisible) \
+                key=\(window.isKeyWindow) alpha=\(window.alphaValue) \
+                screens=\(NSScreen.screens.count) bootstrapped=\(isBootstrapped)
+                """)
+        }
     }
 }

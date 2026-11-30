@@ -396,6 +396,10 @@ final class AppState {
     }
 
     private var didBootstrap = false
+
+    /// Popover 窗口探针日志用：弹窗出现时 bootstrap 是否已经完成。
+    var hasBootstrapped: Bool { didBootstrap }
+
     private var quotaCache = QuotaCachePayload()
     /// 批次 C：本轮标脏的额度持久化文件，刷新 / bootstrap / 设置操作末尾统一落盘。
     private var dirtyQuotaFiles: Set<QuotaFile> = []
