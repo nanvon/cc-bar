@@ -2448,9 +2448,13 @@ private extension View {
 /// 右侧粒度 + 范围分段控件，额度页不显示。一行放不下时拆成两行：第一行左侧内容 + 粒度，
 /// 第二行范围控件铺满整行。
 ///
-/// 是否换行用 `ViewThatFits` 按理想宽度判断。左侧的理想宽度固定取「最长的视图标题 + 起止日期」，
-/// 与当前视图、说明文案、是否选中自定义都无关：同一窗口宽度下各视图行数一致，切换视图、
-/// 选中自定义都不会让顶栏在一行 / 两行之间跳。说明文案放不下时截断。
+/// 是否换行按实测宽度判断：一行所需宽度固定取「最长的视图标题 + 起止日期 + 粒度 / 范围控件」，
+/// 与当前视图、说明文案、扫描状态、是否选中自定义都无关：同一窗口宽度下各视图行数一致，
+/// 切换视图、选中自定义都不会让顶栏在一行 / 两行之间跳。说明文案放不下时截断。
+///
+/// 不用 `ViewThatFits`：它每轮布局都会重新测量候选视图，候选里只要有 `DatePicker`，
+/// 隐藏或可见的日期控件都可能被反复实例化成新的 `NSDatePicker` / `NSDatePickerCell` 且不释放（#17）。
+/// 这里宽度全部来自普通布局里的隐藏探针，真实日期控件只出现在最终选中的布局里。
 struct StatsTopBar<Detail: View>: View {
     let mode: StatsViewMode
     @Binding var granularity: StatsGranularity
@@ -2459,31 +2463,114 @@ struct StatsTopBar<Detail: View>: View {
     @Binding var customTo: Date
     @ViewBuilder var detail: () -> Detail
 
+    /// 起止日期真实控件的实测宽度；撑宽层和一行宽度判定都用它。
+    @State private var customDatesWidth: CGFloat = 0
+    /// 一行布局所需总宽度的实测值，跨视图固定。
+    @State private var oneLineWidth: CGFloat = 0
+    /// 顶栏可用宽度的实测值。
+    @State private var availableWidth: CGFloat = 0
+
     private var showsRangeControls: Bool { mode != .quota }
 
+    /// 一行放不下时拆两行。可用宽度和一行宽度都来自探针；探针未测出前先按一行排，
+    /// 避免常见的宽窗口首帧先闪一下两行。
+    private var useTwoLines: Bool {
+        guard showsRangeControls, availableWidth > 0, oneLineWidth > 0 else { return false }
+        return availableWidth < oneLineWidth
+    }
+
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                leading
-                if showsRangeControls {
-                    // 两个控件固定取理想宽度。HStack 按「剩余宽度 ÷ 剩余子视图数」逐个分配,
-                    // 左侧 maxWidth: .infinity 的内容也会分走一份,范围控件拿不到骨架宽度就被压窄,
-                    // 「自定义」缩成「自…」。能否放下已由 ViewThatFits 按理想宽度判断过。
-                    granularityBar
-                    StatsRangePicker(granularity: granularity, range: $range)
-                        .fixedSize(horizontal: true, vertical: false)
+        ZStack(alignment: .topLeading) {
+            Group {
+                if useTwoLines {
+                    // useTwoLines 只在 showsRangeControls 时为 true。
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 12) {
+                            leading
+                            granularityBar
+                        }
+                        StatsRangePicker(granularity: granularity, range: $range, fillsWidth: true)
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        leading
+                        if showsRangeControls {
+                            // 两个控件固定取理想宽度。HStack 按「剩余宽度 ÷ 剩余子视图数」逐个分配,
+                            // 左侧 maxWidth: .infinity 的内容也会分走一份,范围控件拿不到骨架宽度就被压窄,
+                            // 「自定义」缩成「自…」。能否放下已由 useTwoLines 按实测宽度判断过。
+                            granularityBar
+                            StatsRangePicker(granularity: granularity, range: $range)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
                 }
             }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) {
-                    leading
-                    if showsRangeControls { granularityBar }
-                }
-                if showsRangeControls {
-                    StatsRangePicker(granularity: granularity, range: $range, fillsWidth: true)
-                }
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            availableWidthProbe
+            oneLineWidthProbe
+            customDatesProbe
         }
+        .onPreferenceChange(CustomDatesWidthKey.self) { width in
+            if width > 0 { customDatesWidth = width }
+        }
+        .onPreferenceChange(OneLineWidthKey.self) { width in
+            if width > 0 { oneLineWidth = width }
+        }
+        .onPreferenceChange(AvailableWidthKey.self) { width in
+            if width > 0 { availableWidth = width }
+        }
+    }
+
+    /// 顶栏被父视图提议的宽度。用一条可压缩到 0 高的 `Color.clear` 兜住提议宽度，
+    /// 不读内容自己的尺寸——内容里的固定宽度撑宽层超宽时，内容尺寸会大于可用宽度。
+    private var availableWidthProbe: some View {
+        Color.clear
+            .frame(maxWidth: .infinity, maxHeight: 0)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: AvailableWidthKey.self, value: proxy.size.width)
+                }
+            )
+    }
+
+    /// 一行布局的实测宽度：最长标题 + 起止日期 + 两个分段控件，与当前状态无关。
+    /// 始终包含分段控件，额度页也照常测量，切回其他视图时不会因宽度状态滞后而先按一行排。
+    private var oneLineWidthProbe: some View {
+        HStack(spacing: 12) {
+            leadingSkeleton
+            granularityBar
+            StatsRangePicker(granularity: granularity, range: $range)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .fixedSize()
+        .hidden()
+        .allowsHitTesting(false)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: OneLineWidthKey.self, value: proxy.size.width)
+            }
+        )
+        .frame(width: 0, height: 0)
+    }
+
+    /// 起止日期的宽度探针：只测宽，0×0 占位、不绘制、不响应交互。
+    /// 不在任何测量容器里，正常布局只实例化一次；日期固定取两位月 / 日，保证撑宽层覆盖可见日期的最大宽度，
+    /// 同时让一行判定不随所选日期变化。
+    private var customDatesProbe: some View {
+        let calendar = Calendar(identifier: .gregorian)
+        let date = calendar.date(from: DateComponents(year: 2026, month: 9, day: 15, hour: 12))
+            ?? Date(timeIntervalSinceReferenceDate: 0)
+        return customDates(from: .constant(date), to: .constant(date))
+            .fixedSize()
+            .hidden()
+            .allowsHitTesting(false)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: CustomDatesWidthKey.self, value: proxy.size.width)
+                }
+            )
+            .frame(width: 0, height: 0)
     }
 
     /// 左侧内容。底下叠一层隐藏的「最长标题 + 起止日期」只撑宽度：理想宽度由它决定，
@@ -2491,13 +2578,8 @@ struct StatsTopBar<Detail: View>: View {
     /// 最小高度 24 与分段控件同高，额度页没有控件时顶栏高度不变。
     private var leading: some View {
         ZStack(alignment: .leading) {
-            HStack(spacing: 12) {
-                ZStack(alignment: .leading) {
-                    ForEach(StatsViewMode.allCases, id: \.self) { titleText($0.title) }
-                }
-                customDates(from: .constant(Date()), to: .constant(Date()))
-            }
-            .hidden()
+            leadingSkeleton
+                .hidden()
 
             HStack(spacing: 12) {
                 titleText(mode.title)
@@ -2510,6 +2592,18 @@ struct StatsTopBar<Detail: View>: View {
             .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
         }
         .frame(minHeight: 24)
+    }
+
+    /// 撑宽层：所有视图标题里最长的一个 + 起止日期占位。宽度不随当前视图 / 日期选择变化。
+    private var leadingSkeleton: some View {
+        HStack(spacing: 12) {
+            ZStack(alignment: .leading) {
+                ForEach(StatsViewMode.allCases, id: \.self) { titleText($0.title) }
+            }
+            Color.clear
+                .frame(width: customDatesWidth, height: 24)
+        }
+        .fixedSize()
     }
 
     private func titleText(_ title: String) -> some View {
@@ -2545,6 +2639,27 @@ struct StatsTopBar<Detail: View>: View {
                      label: { tr($0.englishLabel, $0.chineseLabel) },
                      selection: $granularity)
             .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct CustomDatesWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct OneLineWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct AvailableWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
