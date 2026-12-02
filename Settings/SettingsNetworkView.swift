@@ -40,11 +40,17 @@ struct SettingsNetworkView: View {
                 chinese: "后台刷新频率",
                 isHighlighted: highlightedSection == "network-polling"
             ) {
+                let antigravityClamped = settings.isProviderEnabled(.antigravity)
+                    && (settings.quotaInterval.seconds ?? 0) < QuotaRefreshPolicy.minSuccessInterval(for: .antigravity)
                 SettingsRow(
                     label: "Quota refresh interval",
                     chinese: "额度刷新间隔",
-                    desc: "How often CCBar fetches remaining quota from enabled agents.",
-                    chineseDesc: "向已启用的 Agent 查询剩余额度的轮询周期"
+                    desc: antigravityClamped
+                        ? "How often CCBar fetches remaining quota from enabled agents. Antigravity queries via the agy CLI at least 5 minutes apart."
+                        : "How often CCBar fetches remaining quota from enabled agents.",
+                    chineseDesc: antigravityClamped
+                        ? "向已启用的 Agent 查询剩余额度的轮询周期。Antigravity 通过 agy 命令行查询，后台最少间隔 5 分钟。"
+                        : "向已启用的 Agent 查询剩余额度的轮询周期"
                 ) {
                     Picker("", selection: Binding(
                         get: { settings.quotaInterval },

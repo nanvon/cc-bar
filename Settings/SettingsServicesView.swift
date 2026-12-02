@@ -407,8 +407,8 @@ struct SettingsServicesView: View {
             subtitle: subtitle,
             footnote: app == .antigravity
                 ? tr(
-                    "Quota uses official agy CLI (≥30m); chats read locally. Without agy, local usage only.",
-                    "额度仅通过官方 agy CLI 低频查询（最短 30 分钟），本地对话只读；未装 agy 只计用量。"
+                    "Quota uses official agy CLI (≥5m); chats read locally. Without agy, local usage only.",
+                    "额度仅通过官方 agy CLI 低频查询（最短 5 分钟），本地对话只读；未装 agy 只计用量。"
                 )
                 : nil,
             errorDetail: error,
@@ -491,8 +491,8 @@ struct SettingsServicesView: View {
     private func toggleHelp(for app: QuotaApp) -> String {
         guard app == .antigravity else { return defaultToggleHelp }
         return tr(
-            "When on, checks quota via the official agy CLI (/usage, every 30 min) and reads local chats only—no direct Google API calls or token renewal. Turning off stops updates and hides data; saved usage is kept.",
-            "开启后仅通过官方 agy CLI（/usage，最短间隔 30 分钟）低频查额度，并只读本地对话统计（不直连 Google、不自刷令牌）；关闭后停止更新并隐藏数据，已保存用量会保留。"
+            "When on, checks quota via the official agy CLI (/usage, at least 5 min apart) and reads local chats only—no direct Google API calls or token renewal. Turning off stops updates and hides data; saved usage is kept.",
+            "开启后仅通过官方 agy CLI（/usage，最短间隔 5 分钟）低频查额度，并只读本地对话统计（不直连 Google、不自刷令牌）；关闭后停止更新并隐藏数据，已保存用量会保留。"
         )
     }
 
@@ -539,8 +539,8 @@ struct SettingsServicesView: View {
     private func offHint(for app: QuotaApp) -> String? {
         switch app {
         case .antigravity:
-            tr("Turning on checks quota via the official agy CLI (/usage, at least 30 min apart) and reads local Antigravity conversation records.",
-               "开启后将通过官方 agy CLI（/usage，间隔不少于 30 分钟）低频查询额度，并只读统计本机 Antigravity 对话用量。")
+            tr("Turning on checks quota via the official agy CLI (/usage, at least 5 min apart) and reads local Antigravity conversation records.",
+               "开启后将通过官方 agy CLI（/usage，间隔不少于 5 分钟）低频查询额度，并只读统计本机 Antigravity 对话用量。")
         case .cursor:
             tr("Turning on reads Cursor's sign-in to fetch quota and usage online.",
                "开启后会读取 Cursor 的登录状态，联网查询额度和用量。")

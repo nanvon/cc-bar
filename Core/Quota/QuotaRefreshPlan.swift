@@ -82,8 +82,8 @@ nonisolated enum QuotaRefreshPolicy {
 
     static func minSuccessInterval(for app: QuotaApp) -> TimeInterval {
         switch app {
-        // 仅通过官方 agy CLI 低频查额度，避免高频自动化轮询触发风控或额外唤醒开销；至少隔 30 分钟。
-        case .antigravity: return 30 * 60
+        // 仅通过官方 agy CLI 低频查额度，跟随全局刷新间隔但至少隔 5 分钟，避免高频冷启动子进程或触发风控。
+        case .antigravity: return 5 * 60
         case .codex, .claude, .cursor, .commandCode, .opencodeGo: return defaultMinSuccessInterval
         }
     }
