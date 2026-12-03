@@ -350,6 +350,18 @@ final class ProjectUsageTests: XCTestCase {
         XCTAssertNil(CodexJSONLScanner.continuationThreadID(inSessionMeta: [
             "id": "base", "history_base": ["thread_id": ""]
         ]))
+        XCTAssertEqual(CodexJSONLScanner.continuationThreadID(
+            inSessionMeta: ["id": "base", "history_mode": "paginated"],
+            ownSessionID: "segment"
+        ), "base", "无 history_base 但带 paginated 且与自身 UUID 不同时认作续接段")
+        XCTAssertNil(CodexJSONLScanner.continuationThreadID(
+            inSessionMeta: ["id": "base", "history_mode": "paginated"],
+            ownSessionID: "base"
+        ), "原对话首文件 id 与自身一致，不算续接段")
+        XCTAssertNil(CodexJSONLScanner.continuationThreadID(
+            inSessionMeta: ["id": "base", "history_mode": "paginated", "forked_from_id": "other"],
+            ownSessionID: "segment"
+        ))
     }
 
     // MARK: - Codex 子任务并入父对话

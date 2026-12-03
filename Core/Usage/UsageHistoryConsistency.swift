@@ -473,10 +473,11 @@ nonisolated struct UsageMessageLedgerPayload: Sendable, Codable, Equatable {
 /// v3（Claude）：跨轮扫描的消息补上计时，识别桌面端续接对话；重建一次补齐现存日志。
 /// v4（Claude）：Claude 3p 按 Magpie 请求记录还原渠道与实际模型；重建一次修正现存日志的归属。
 /// v3（Codex）：子智能体消息打断的请求重新计时，读取 `cache_write_input_tokens`；重建一次修正现存日志。
+/// v4（Codex）：从 `item_completed`（`UserMessage`）提取对话标题，并识别无 `history_base` 的分页分段；重建一次补齐现存日志。
 nonisolated enum UsageStatsRules {
     static let versions: [UsageApp: Int] = [
         .claude: 4,
-        .codex: 3,
+        .codex: 4,
         .pi: 3,
         .opencode: 2,
         .dsh: 2,

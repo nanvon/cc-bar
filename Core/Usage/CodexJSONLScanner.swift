@@ -322,7 +322,7 @@ enum CodexJSONLScanner {
                         state.conversationParentSession = meta.flatMap(parentThreadID(inSessionMeta:)) ?? ""
                     }
                     if state.codexContinuationOf == nil {
-                        state.codexContinuationOf = meta.flatMap(Self.continuationThreadID(inSessionMeta:)) ?? ""
+                        state.codexContinuationOf = meta.flatMap { Self.continuationThreadID(inSessionMeta: $0, ownSessionID: id) } ?? ""
                     }
                     // 旧状态里分段自己的 cwd 可能没记到（首条 session_meta 的 id 与文件名不同，
                     // 曾被当成重放行跳过），补读首行时一并补齐。
@@ -418,7 +418,7 @@ enum CodexJSONLScanner {
                     // fork 文件里混着父会话原样重放的 session_meta，只有自身那条能定义会话元数据。
                     // 分页历史的分段反过来：首行 session_meta 的 id 就是原对话（文件名里才是分段 id），
                     // 它带 `history_base.thread_id` 指回自己，据此认作自身那条。
-                    let historyBase = Self.continuationThreadID(inSessionMeta: payload)
+                    let historyBase = Self.continuationThreadID(inSessionMeta: payload, ownSessionID: ownSessionID)
                     let isOwnMeta = metaID == nil || metaID == ownSessionID
                         || (!sawOwnMeta && historyBase != nil && historyBase == metaID)
                     if isOwnMeta {
@@ -434,11 +434,21 @@ enum CodexJSONLScanner {
                 }
 
                 if type == "event_msg",
-                   let payload = root["payload"] as? [String: Any],
-                   (payload["type"] as? String) == "user_message",
-                   fallbackTitle == nil {
-                    fallbackTitle = ConversationTitleIndex.clean(payload["message"] as? String)
-                    continue
+                   let payload = root["payload"] as? [String: Any] {
+                    let kind = payload["type"] as? String
+                    if kind == "user_message" {
+                        if fallbackTitle == nil {
+                            fallbackTitle = ConversationTitleIndex.clean(payload["message"] as? String)
+                        }
+                        continue
+                    }
+                    if kind == "item_completed",
+                       fallbackTitle == nil,
+                       let item = payload["item"] as? [String: Any],
+                       (item["type"] as? String) == "UserMessage" {
+                        fallbackTitle = ConversationTitleIndex.userMessage(from: item["content"])
+                        // 不 continue：同一条 item_completed 仍需走下方 updateTiming 记录请求发出时间。
+                    }
                 }
 
                 if type == "turn_context" {
@@ -591,7 +601,7 @@ enum CodexJSONLScanner {
             state.codexContinuationOf = ""
         } else if state.codexContinuationOf == nil {
             let meta = firstLineSessionMeta(url: url)
-            state.codexContinuationOf = meta.flatMap(Self.continuationThreadID(inSessionMeta:)) ?? ""
+            state.codexContinuationOf = meta.flatMap { Self.continuationThreadID(inSessionMeta: $0, ownSessionID: ownSessionID) } ?? ""
             // 旧状态里分段自己的 cwd 也可能没记到，与续接关系一起补齐。
             if sessionCwd.isEmpty {
                 sessionCwd = meta.flatMap { $0["cwd"] as? String } ?? sessionCwd
@@ -817,14 +827,25 @@ enum CodexJSONLScanner {
     }
 
     /// 分页历史（`history_mode=paginated`）分段文件所指的原对话 id：
-    /// `session_meta.payload.history_base.thread_id`。文件名末尾是分段自己的 UUID，
-    /// 首行 `session_meta` 的 id 仍是原对话；手动 fork 另建 thread 并写 `forked_from_id`，
-    /// 没有 `history_base`，不算续接段。字段缺失时返回 nil。
-    nonisolated static func continuationThreadID(inSessionMeta payload: [String: Any]) -> String? {
-        guard nonEmpty(payload["forked_from_id"] as? String) == nil,
-              let history = payload["history_base"] as? [String: Any]
-        else { return nil }
-        return nonEmpty(history["thread_id"] as? String)
+    /// - 旧格式：`session_meta.payload.history_base.thread_id`。
+    /// - 新格式（Codex 0.173+）：`history_mode == "paginated"`，首行 `session_meta`
+    ///   不再带 `history_base`，但其 `id` 仍是原对话 UUID、与分段文件自身 UUID（`ownSessionID`）不同。
+    /// 手动 fork 另建 thread 并写 `forked_from_id`，且首行 `id` 与自身一致，不算续接段。字段缺失时返回 nil。
+    nonisolated static func continuationThreadID(
+        inSessionMeta payload: [String: Any],
+        ownSessionID: String? = nil
+    ) -> String? {
+        guard nonEmpty(payload["forked_from_id"] as? String) == nil else { return nil }
+        if let history = payload["history_base"] as? [String: Any] {
+            return nonEmpty(history["thread_id"] as? String)
+        }
+        if (payload["history_mode"] as? String) == "paginated",
+           let ownSessionID,
+           let metaID = nonEmpty(payload["id"] as? String) ?? nonEmpty(payload["session_id"] as? String),
+           metaID != ownSessionID {
+            return metaID
+        }
+        return nil
     }
 
     /// 分段文件续接的原对话 id；不是分段（或指向自身）时返回 nil。

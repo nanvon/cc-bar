@@ -620,6 +620,49 @@ final class ScannerIncrementalTests: XCTestCase {
         XCTAssertEqual(seed.project.name, "ccbar-fixture", "旧状态里被跳过的 cwd 一并补齐")
     }
 
+    /// Codex 0.173+ / Orca 不写 session_index 也不写旧的 user_message，用户消息落在 item_completed.UserMessage；
+    /// 同时新版分页分段可能省略 history_base，仅保留 history_mode=paginated 且 session_meta.id 指向原对话。
+    func testCodexItemCompletedUserMessageTitleAndPaginatedSegmentWithoutHistoryBase() async throws {
+        let sessions = tempDir.appendingPathComponent("sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let originalID = "77777777-7777-4777-8777-777777777777"
+        let segmentID = "88888888-8888-4888-8888-888888888888"
+        let t0 = 1_792_022_400_000
+        let stamp = { (ms: Int) in ISO8601DateFormatter.ccbarTestFormatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)) }
+
+        let originalFile = sessions.appendingPathComponent("rollout-2026-12-03T11-39-09-\(originalID).jsonl")
+        try writeLines([
+            #"{"timestamp":"2026-12-03T03:39:09Z","type":"session_meta","payload":{"id":"\#(originalID)","session_id":"\#(originalID)","cwd":"/tmp/ccbar-orca","originator":"orca_desktop","history_mode":"paginated"}}"#,
+            #"{"timestamp":"2026-12-03T03:39:10Z","type":"turn_context","payload":{"model":"gpt-6.1-sol"}}"#,
+            #"{"timestamp":"\#(stamp(t0))","type":"event_msg","payload":{"type":"item_completed","started_at_ms":\#(t0),"completed_at_ms":\#(t0),"item":{"type":"UserMessage","content":[{"type":"text","text":"修复 Orca 下 Codex 不显示标题"}]}}}"#,
+            codexItem(t0 + 3_000, type: "Reasoning", started: t0 + 1_000),
+            codexUsageRecord(t0 + 4_000, output: 300),
+            codexTokenCount(t0 + 4_001, output: 300, total: 1_000),
+        ], to: originalFile)
+
+        let segmentFile = sessions.appendingPathComponent("rollout-2026-12-03T11-40-18-\(originalID)_\(segmentID).jsonl")
+        try writeLines([
+            #"{"timestamp":"2026-12-03T03:40:18Z","type":"session_meta","payload":{"id":"\#(originalID)","session_id":"\#(originalID)","cwd":"/tmp/ccbar-orca","originator":"orca_desktop","history_mode":"paginated"}}"#,
+            #"{"timestamp":"2026-12-03T03:40:19Z","type":"turn_context","payload":{"model":"gpt-6.1-sol"}}"#,
+            #"{"timestamp":"2026-12-03T03:40:20Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"修复 Orca 下 Codex 不显示标题"}]}}}"#,
+            codexTokenCount(t0 + 70_000, output: 120, total: 1_200),
+        ], to: segmentFile)
+
+        let result = await CodexJSONLScanner.scan(previous: [:], roots: [sessions], indexedTitles: [:])
+        let seeds = Dictionary(uniqueKeysWithValues: result.conversationSeeds.map { ($0.key, $0) })
+        let originalSeed = try XCTUnwrap(seeds["codex:\(originalID)"])
+        XCTAssertEqual(originalSeed.title, "修复 Orca 下 Codex 不显示标题")
+        XCTAssertNil(originalSeed.continuationKey)
+        let entry = try XCTUnwrap(result.entries.first { $0.conversationKey == "codex:\(originalID)" })
+        XCTAssertEqual(entry.timing, RequestTiming(firstTokenMs: 1000, generationMs: 3000),
+                       "提取标题不能跳过 UserMessage 的计时状态更新")
+
+        let segmentSeed = try XCTUnwrap(seeds["codex:\(segmentID)"])
+        XCTAssertEqual(segmentSeed.continuationKey, "codex:\(originalID)")
+        XCTAssertEqual(segmentSeed.project.name, "ccbar-orca")
+        XCTAssertEqual(segmentSeed.title, "修复 Orca 下 Codex 不显示标题")
+    }
+
     // MARK: - Claude
 
     /// Claude 同样按 alive 清理已删除文件的 watermark。
