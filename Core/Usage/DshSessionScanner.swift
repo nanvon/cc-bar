@@ -135,7 +135,14 @@ enum DshSessionScanner {
             totalTokensMismatchCount: 0
         )
 
-        let selections = roots.map { selectedLogs(under: $0, hadPreviousLogs: !previous.isEmpty) }
+        // 是否有历史记录按根判断：一个根有旧状态，不代表另一个从未用过的可选根也曾经存在。
+        let selections = roots.map { root in
+            let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+            return selectedLogs(
+                under: root,
+                hadPreviousLogs: previous.keys.contains { $0.hasPrefix(prefix) }
+            )
+        }
         let allLogs = selections.flatMap(\.logs).sorted { $0.fileURL.path < $1.fileURL.path }
         let failedPrefixes = selections.flatMap(\.failedPrefixes)
         let logs = minimumMtime.map { minimum in

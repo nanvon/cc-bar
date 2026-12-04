@@ -253,6 +253,36 @@ final class DshContributionTests: XCTestCase {
         XCTAssertFalse(result.isComplete)
     }
 
+    /// 只有一个根有历史记录时，另一个从未存在的可选根（如 `~/.ds-bot/sessions`）不算枚举失败。
+    func testMissingRootWithoutHistoryDoesNotFailIncrementalScan() throws {
+        let missingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dsh-missing-\(UUID().uuidString)", isDirectory: true)
+        let roots = [logs.root, missingRoot]
+        try logs.write(project: "p", session: "s", file: "session.v1.jsonl.zstd", bytes: try log(session: "s", inputs: [10]))
+
+        let first = DshSessionScanner.scan(previous: [:], roots: roots)
+        XCTAssertTrue(first.isComplete)
+        XCTAssertEqual(first.failedDirectoryCount, 0)
+
+        let second = DshSessionScanner.scan(previous: first.newState, roots: roots)
+        XCTAssertEqual(second.failedDirectoryCount, 0)
+        XCTAssertTrue(second.isComplete)
+        let contributions = DshContributionStore.apply(scan: first, to: [:]).contributions
+        XCTAssertEqual(DshContributionStore.apply(scan: second, to: contributions).contributions, contributions)
+    }
+
+    /// 曾有记录的根消失后仍要计失败并保留旧状态。
+    func testMissingRootWithHistoryStillFails() throws {
+        try logs.write(project: "p", session: "s", file: "session.v1.jsonl.zstd", bytes: try log(session: "s", inputs: [10]))
+        let first = DshSessionScanner.scan(previous: [:], root: logs.root)
+        try FileManager.default.removeItem(at: logs.root)
+
+        let second = DshSessionScanner.scan(previous: first.newState, root: logs.root)
+        XCTAssertEqual(second.failedDirectoryCount, 1)
+        XCTAssertEqual(second.newState, first.newState)
+        XCTAssertFalse(second.isComplete)
+    }
+
     // MARK: - 子代理归根
 
     func testParentAppearingLaterRefoldsExistingContributions() throws {
