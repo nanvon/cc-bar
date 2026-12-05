@@ -3996,12 +3996,8 @@ private struct GoModelsPricingPanel: View {
     let store: OpenCodeGoModelsStore
     @Binding var sort: GoModelSort
     @Binding var tier: OpenCodeGoTier
-    /// 是否显示免费模型。默认关闭：它们的价格都是 0，信息量低，
-    /// 开着会把付费模型的性价比对比（页面的主要用途）挤出屏幕。
-    @State private var showsFree = false
 
-    /// 排序后再按「是否显示免费」过滤；排序基于全部模型，保证刻度不因过滤而变。
-    private var allRows: [OpenCodeGoModel] {
+    private var rows: [OpenCodeGoModel] {
         OpenCodeGoModelRanking.rows(
             models: store.models,
             sort: sort,
@@ -4009,15 +4005,11 @@ private struct GoModelsPricingPanel: View {
         )
     }
 
-    private var rows: [OpenCodeGoModel] {
-        showsFree ? allRows : allRows.filter { !$0.isFree }
-    }
-
     /// 条形图的满宽基准：取当前口径下的**有限**最大值。
     /// 免费模型的购买力是 `+∞`（单价 0），若参与取最大值会把其他条全压成 0，
-    /// 所以基准只取有限值；免费模型自己单独画固定长度。
+    /// 所以基准只取有限值；免费模型本身不画条（见 `GoModelRow`）。
     private var scaleMax: Double {
-        let finite = allRows.compactMap { sort.value(for: $0, tier: tier) }
+        let finite = rows.compactMap { sort.value(for: $0, tier: tier) }
             .filter { $0.isFinite && $0 > 0 }
         return finite.max() ?? 0
     }
@@ -4048,16 +4040,6 @@ private struct GoModelsPricingPanel: View {
             .truncationMode(.tail)
 
             Spacer(minLength: 8)
-
-            // 免费模型默认隐藏：它们只在购买力口径有意义（条固定 60%），
-            // 在价格 / 额度口径下信息量低，会挤掉付费模型的对比空间。
-            Toggle(tr("Free", "免费"), isOn: $showsFree)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11))
-                .help(tr(
-                    "Show models that cost nothing.",
-                    "显示不收费的模型。"
-                ))
 
             SegmentedBar(items: GoModelSort.allCases, label: { $0.label }, selection: $sort)
             SegmentedBar(
@@ -4135,14 +4117,11 @@ private struct GoModelRow: View {
 
     private var value: Double? { sort.value(for: model, tier: tier) }
 
-    /// 条形比例，对数刻度。购买力的跨度可达数十倍（免费 → $20/M），
+    /// 条形比例，对数刻度。购买力的跨度可达数十倍（$0.0028/M → $20/M），
     /// 线性刻度会让贵模型的条几乎消失，所以按 log 映射。
-    /// 真免费（输入输出都 0）固定画 60%，与有价模型明显区分，
-    /// 又不会让一排满条把真正有信息量的部分挤出屏幕。
+    /// 免费模型不走这里（它们不画条，改显示参数），所以 `value` 一定是有限值。
     private var ratio: Double {
-        guard let value else { return 0 }
-        if !value.isFinite { return 0.6 }
-        guard value > 0, scaleMax > 0 else { return 0 }
+        guard let value, value.isFinite, value > 0, scaleMax > 0 else { return 0 }
         let floor: Double = 1                    // 1 token/$ 以下统一画最短
         let top = max(scaleMax, floor * 10)
         let clamped = max(value, floor)
@@ -4197,8 +4176,15 @@ private struct GoModelRow: View {
                 }
                 .frame(width: 210, alignment: .leading)
 
-                ProgressBar(value: ratio, tint: .opencodeAccent, height: 6)
-                    .frame(maxWidth: .infinity)
+                // 免费模型没有可比的价格刻度，条形位置改放模型参数；
+                // 其余模型照常按购买力画条，两者共用同一列宽，行与行仍然对齐。
+                if model.isFree {
+                    freeSpecs
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ProgressBar(value: ratio, tint: .opencodeAccent, height: 6)
+                        .frame(maxWidth: .infinity)
+                }
 
                 Text(leadValue)
                     .font(.system(size: 12, weight: .semibold))
@@ -4229,6 +4215,39 @@ private struct GoModelRow: View {
         }
         .padding(.vertical, 7)
         .help(tooltip)
+    }
+
+    /// 免费模型在条形位置展示的参数。它们没有有意义的价格刻度，
+    /// 但仍要占住同一列，让所有行的名称组、数值列保持对齐。
+    private var freeSpecs: some View {
+        HStack(spacing: 12) {
+            if let context = model.limit?.context {
+                spec(icon: "arrow.left.and.right", text: StatsFormatter.compactToken(context))
+            }
+            if let output = model.limit?.output {
+                spec(icon: "arrow.up.right", text: StatsFormatter.compactToken(output))
+            }
+            if let peak = model.peakMultiplier, model.hasPeakMultiplier {
+                spec(icon: "clock.badge.exclamationmark", text: "×\(GoModelsPriceFormat.plain(peak))")
+            }
+            if model.limit?.context == nil, model.limit?.output == nil {
+                Text(tr("no specs", "无参数"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .lineLimit(1)
+    }
+
+    private func spec(icon: String, text: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9))
+            Text(text)
+                .monospacedDigit()
+        }
+        .font(.system(size: 10.5))
+        .foregroundStyle(.tertiary)
     }
 
     /// 第二行的「标签 + 值」。值区按内容取宽，不做 fixedSize：
