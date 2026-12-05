@@ -817,10 +817,11 @@ struct StatsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 16)
-        // 显式限定内容宽度并让子项在内部收敛：不给宽度约束时，任一子项
-        // 内容超出侧栏可用宽（如较长的服务名）会让整个 VStack 变宽，
-        // 外部 frame(width:) 居中后两侧一起被裁，表现为左边文字缺一截。
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // 侧栏自己钉死宽度：外层虽然也给了 frame(width:)，但那是在 HStack 里、
+        // 可能因整行溢出而失效。这里再约束一次并把溢出的部分裁掉，
+        // 保证无论外部布局怎样，标签都不会被推出窗口左边缘。
+        .frame(width: MainWindowLayout.sidebarWidth - 24, alignment: .leading)
+        .frame(width: MainWindowLayout.sidebarWidth, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .top)
         .clipped()
         .background(.regularMaterial)
