@@ -817,7 +817,12 @@ struct StatsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 16)
+        // 显式限定内容宽度并让子项在内部收敛：不给宽度约束时，任一子项
+        // 内容超出侧栏可用宽（如较长的服务名）会让整个 VStack 变宽，
+        // 外部 frame(width:) 居中后两侧一起被裁，表现为左边文字缺一截。
+        .frame(maxWidth: .infinity, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .top)
+        .clipped()
         .background(.regularMaterial)
     }
 
@@ -4147,12 +4152,13 @@ private struct GoModelsPricingPanel: View {
     /// 条形图的满宽基准：取 chat 模型在当前口径下的**有限**最大值。
     /// 免费模型的购买力是 `+∞`（单价 0），若参与取最大值会把其他条全压成 0，
     /// 所以基准只取有限值；免费模型本身不画条（见 `GoModelRow`）。
-    /// 排名百分位：0 = 最划算（列表最上），1 = 最贵（列表最下）。
-    /// 条长与颜色都按百分位分布 —— 购买力绝对值跨度太大，
-    /// 按百分位才能让长度差与「绿→黄→红」在整列里均匀铺开。
-    private func rankFraction(at index: Int, of count: Int) -> Double {
-        guard count > 1 else { return 0 }
-        return Double(index) / Double(count - 1)
+    /// chat 模型在当前口径下的取值区间，供行内做 Min-Max 线性归一化。
+    /// 只统计画条的模型（排除免费 / 无价 / 非有限值），否则 min 会被 0 拉偏。
+    private var scaleBounds: (min: Double, max: Double)? {
+        let values = chatRows.compactMap { sort.value(for: $0, tier: tier) }
+            .filter { $0.isFinite && $0 > 0 }
+        guard let minValue = values.min(), let maxValue = values.max() else { return nil }
+        return (minValue, maxValue)
     }
 
     var body: some View {
@@ -4203,31 +4209,45 @@ private struct GoModelsPricingPanel: View {
             emptyState
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(chatRows.enumerated()), id: \.element.id) { index, model in
-                        if index > 0 {
-                            Divider().opacity(0.5)
-                        }
-                        GoModelRow(
-                            model: model,
-                            sort: sort,
-                            tier: tier,
-                            rankFraction: rankFraction(at: index, of: chatRows.count)
-                        )
-                    }
-
-                    if !otherRows.isEmpty {
-                        otherSectionHeader
-                            .padding(.top, 14)
-                        ForEach(Array(otherRows.enumerated()), id: \.element.id) { index, model in
-                            Divider().opacity(0.5)
+                VStack(alignment: .leading, spacing: 0) {
+                    // LLM 区：独立的卡片。
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(chatRows.enumerated()), id: \.element.id) { index, model in
+                            if index > 0 {
+                                Divider().opacity(0.5)
+                            }
                             GoModelRow(
                                 model: model,
                                 sort: sort,
                                 tier: tier,
-                                rankFraction: nil
+                                scaleMin: scaleBounds?.min,
+                                scaleMax: scaleBounds?.max
                             )
                         }
+                    }
+
+                    // 其他模型区：与 LLM 区分开一张卡片，中间留出明显间隔。
+                    if !otherRows.isEmpty {
+                        otherSectionHeader
+                            .padding(.top, 22)
+
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(otherRows.enumerated()), id: \.element.id) { index, model in
+                                if index > 0 {
+                                    Divider().opacity(0.5)
+                                }
+                                GoModelRow(
+                                    model: model,
+                                    sort: sort,
+                                    tier: tier,
+                                    scaleMin: nil,
+                                    scaleMax: nil
+                                )
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 10)
+                        .ccPanel(cornerRadius: 8)
                     }
                 }
                 // 右侧留出滚动条宽度：否则悬浮滚动条会压在价格列上。
@@ -4290,9 +4310,9 @@ private struct GoModelRow: View {
     let model: OpenCodeGoModel
     let sort: GoModelSort
     let tier: OpenCodeGoTier
-    /// 在本页 chat 列表里的排名百分位：0 = 最划算（最上），1 = 最贵（最下）。
-    /// 不画条的行为 nil。
-    let rankFraction: Double?
+    /// 本次渲染的取值区间下界 / 上界，用于 Min-Max 归一化。不画条的行传 nil。
+    let scaleMin: Double?
+    let scaleMax: Double?
 
     private var value: Double? { sort.value(for: model, tier: tier) }
 
@@ -4302,27 +4322,25 @@ private struct GoModelRow: View {
         model.isRankedLLM && !model.isFree
     }
 
-    /// 条形颜色：按排名百分位从绿（最划算）渐变到红（最贵）。
-    ///
-    /// 用排名而不是购买力绝对值：条形长度已经是对数刻度，若颜色也按绝对值映射，
-    /// 所有模型都会挤在高位染成一片绿，失去区分度。按百分位铺开能让整列呈现
-    /// 从绿到红的连续梯度，一眼看出「上面划算、下面贵」。
+    /// 条形颜色：与条长共用同一个归一化坐标。
+    /// 归一化值 1（最长 = 最划算）为绿，0.5 为黄，0（最短 = 最贵）为红。
+    /// 因为和长度是同一套刻度，长条必然偏绿、短条必然偏红，不会互相矛盾。
     private var barTint: Color {
-        let t = min(1, max(0, rankFraction ?? 0))
-        // 0 → 绿(长条=划算), 0.5 → 黄, 1 → 红(短条=贵)
+        let t = min(1, max(0, ratio))
+        // t=0 → 红, t=0.5 → 黄, t=1 → 绿
         if t <= 0.5 {
             let k = t / 0.5
             return Color(
-                red: 0.20 + (0.95 - 0.20) * k,
-                green: 0.78 + (0.75 - 0.78) * k,
-                blue: 0.35 + (0.20 - 0.35) * k
+                red: 0.85 + (0.95 - 0.85) * k,
+                green: 0.25 + (0.75 - 0.25) * k,
+                blue: 0.20 + (0.20 - 0.20) * k
             )
         }
         let k = (t - 0.5) / 0.5
         return Color(
-            red: 0.95 + (0.85 - 0.95) * k,
-            green: 0.75 + (0.25 - 0.75) * k,
-            blue: 0.20 + (0.20 - 0.20) * k
+            red: 0.95 + (0.20 - 0.95) * k,
+            green: 0.75 + (0.78 - 0.75) * k,
+            blue: 0.20 + (0.35 - 0.20) * k
         )
     }
 
@@ -4330,14 +4348,29 @@ private struct GoModelRow: View {
     ///
     /// 为什么不用购买力绝对值：该页的购买力跨度可达数十倍（$0.0028/M → $20/M），
     /// 线性映射会让绝大多数模型挤在最短处、几乎看不出差别；对数映射又会把
-    /// 中段的差异压平（4 倍价差只差几个百分点）。按排名铺开则保证每一行都有
-    /// 肉眼可辨的长度差，条的相对长短与颜色梯度共用同一套坐标，读起来一致。
+    /// 条形比例：动态 Min-Max 线性归一化。
     ///
-    /// 取值范围 `0.04...1.0`：最短也留 4% 让条可见，最长占满整列。
+    /// 每次渲染前取当前这批 chat 模型在该口径下的最小 / 最大值，把
+    /// `[min, max]` 线性映射到 `[0.05, 0.95]`：
+    ///
+    ///     y = (x - min) / (max - min) × 0.90 + 0.05
+    ///
+    /// 这样既保证最短的条有 5% 可见、最长的条 95% 不顶到边缘，
+    /// 又**完整保留原始数值之间的比例关系**——如果 A 比 B 贵一倍，
+    /// 映射后它们的长度差依然按同一比例体现。
+    ///
+    /// 不用排名映射：排名会把「差 0.1 块钱」和「差 50 块钱」画成同样的长度差，
+    /// 属于扭曲数据分布。
+    ///
+    /// 边界：全部模型数值相同（max == min）时统一返回中间值 0.5，
+    /// 避免除零，也不谎称有差异。
     private var ratio: Double {
-        guard drawsBar, value != nil else { return 0 }
-        let t = min(1, max(0, rankFraction ?? 0))
-        return 1.0 - t * 0.96
+        guard drawsBar, let value, value.isFinite, value > 0 else { return 0 }
+        guard let minValue = scaleMin, let maxValue = scaleMax, maxValue > minValue else {
+            return 0.5
+        }
+        let normalized = (value - minValue) / (maxValue - minValue)
+        return min(0.95, max(0.05, normalized * 0.90 + 0.05))
     }
 
     /// 右端数值列。画条的行显示购买力（`free` / `out free` / `5M`）；
@@ -4359,7 +4392,7 @@ private struct GoModelRow: View {
                 HStack(spacing: 5) {
                     Text(model.displayName)
                         .font(.system(size: 12.5, weight: .medium))
-                        .lineLimit(1)
+                        .lineLimit(drawsBar ? 1 : 2)
                         .truncationMode(.tail)
                         // 有高峰倍率的模型用黄色标出，扫视时一眼能认出「这行价格会浮动」。
                         .foregroundStyle(model.hasPeakMultiplier ? Color.yellow : Color.primary)
@@ -4385,7 +4418,9 @@ private struct GoModelRow: View {
                             ))
                     }
                 }
-                .frame(width: 210, alignment: .leading)
+                // 画条的行固定名称列宽，保证条形起点逐行对齐；
+                // 不画条的行（其他模型区）放宽约束，让长名字能完整显示。
+                .frame(width: drawsBar ? 210 : nil, alignment: .leading)
 
                 // 只有 chat 类 LLM 才画购买力条；decision / embedding 与免费模型
                 // 没有可比的价格刻度，条形位置改放模型参数。两者共用同一列宽，
@@ -4404,18 +4439,21 @@ private struct GoModelRow: View {
                     .frame(width: 74, alignment: .trailing)
             }
 
-            // 第二行的四个价格 + 右端 ctx。用单行 HStack + 固定的行内间距；
-            // 不给子项 fixedSize，避免总宽超出时被 SwiftUI 挤成第二行。
+            // 第二行：价格明细 + 右端上下文。
+            // 不画条的行已经在上面用标签完整展示了参数，这里只保留价格，
+            // 避免 ctx 在同一行重复出现两次。
             HStack(spacing: 14) {
                 detail(label: tr("in", "输入"), value: model.inputPrice)
                 detail(label: tr("out", "输出"), value: model.outputPrice)
                 detail(label: tr("cache", "缓存"), value: model.cacheReadPrice)
                 // 档位已在面板顶部选择，行内只写「quota」，不重复档位名。
-                detail(label: tr("quota", "额度"), value: tier.monthlyAllowance(model))
+                if tier.monthlyAllowance(model) != nil {
+                    detail(label: tr("quota", "额度"), value: tier.monthlyAllowance(model))
+                }
 
                 Spacer(minLength: 12)
 
-                if let context = model.limit?.context {
+                if drawsBar, let context = model.limit?.context {
                     Text(verbatim: "ctx \(StatsFormatter.compactToken(context))")
                         .font(.system(size: 10.5))
                         .monospacedDigit()
@@ -4432,34 +4470,42 @@ private struct GoModelRow: View {
     /// 不画条的行（decision / embedding / 免费模型）在条形位置展示的参数。
     /// 它们没有有意义的价格刻度，但仍要占住同一列，让所有行的名称组、数值列保持对齐。
     private var modelSpecs: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             if let context = model.limit?.context {
-                spec(icon: "arrow.left.and.right", text: StatsFormatter.compactToken(context))
+                spec(icon: "arrow.left.and.right", label: tr("ctx", "上下文"), value: StatsFormatter.compactToken(context))
             }
             if let output = model.limit?.output {
-                spec(icon: "arrow.up.right", text: StatsFormatter.compactToken(output))
+                spec(icon: "arrow.up.right", label: tr("out", "最大输出"), value: StatsFormatter.compactToken(output))
             }
             if let peak = model.peakMultiplier, model.hasPeakMultiplier {
-                spec(icon: "clock.badge.exclamationmark", text: "×\(GoModelsPriceFormat.plain(peak))")
+                spec(icon: "clock.badge.exclamationmark", label: tr("peak", "高峰"), value: "×\(GoModelsPriceFormat.plain(peak))")
             }
             if model.limit?.context == nil, model.limit?.output == nil {
                 Text(tr("no specs", "无参数"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
             }
+            Spacer(minLength: 0)
         }
-        .lineLimit(1)
+        // 不限制行数：参数区要给全信息，宁可占两行也不截断。
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func spec(icon: String, text: String) -> some View {
-        HStack(spacing: 3) {
+    /// 带标签的参数项：图标 + 文字标签 + 数值。标签让「1.05M」不至于脱离语义。
+    private func spec(icon: String, label: String, value: String) -> some View {
+        HStack(spacing: 4) {
             Image(systemName: icon)
                 .font(.system(size: 9))
-            Text(text)
+                .foregroundStyle(.tertiary)
+            Text(label)
+                .foregroundStyle(.tertiary)
+            Text(value)
                 .monospacedDigit()
+                .foregroundStyle(.secondary)
         }
         .font(.system(size: 10.5))
-        .foregroundStyle(.tertiary)
+        .lineLimit(1)
+        .fixedSize()
     }
 
     /// 第二行的「标签 + 值」。值区按内容取宽，不做 fixedSize：
