@@ -3863,18 +3863,19 @@ enum StatsFormatter {
     }
 }
 
-/// 条形图组件：底条用基准色，高峰时段占比那一段叠红色。
+/// 条形图：有高峰倍率时拆成两段。
 ///
-/// 视觉语义 —— 条形总长是「这个模型每美元的购买力」（按低谷价算，与其他模型同口径）；
-/// 右侧一段红表示「这部分在高峰时段会被加价吃掉」。加价越狠、高峰越长，红段越宽，
-/// 一眼就能看出「这个模型的实际可用量打折多少」，不需要读文字。
+/// 语义 —— 条形总长是该模型每美元的购买力（低谷价口径，与其他模型同坐标）。
+/// - **左段红色**：高峰时段「买不到」的那部分，宽度 = `1 - 1/倍率`（×2 时正好一半）
+/// - **右段橙色**：实际能买到的部分
+///
+/// 红色在左、橙色在右，读起来像是「先被扣掉一截，剩下的才是真实可用」。
+/// 没有倍率的模型整条就是橙色，与其他行视觉连续。
 private struct PeakAwareBar: View {
     /// 总长度（0...1），已按 Min-Max 归一化。
     let value: Double
-    /// 红段占总长的比例（0...1）。0 表示没有高峰加价，不画红段。
+    /// 红色段占总长的比例（0...1）。0 表示没有高峰加价，整条橙色。
     let peakShare: Double
-    let baseTint: Color
-    let peakTint: Color
     var height: CGFloat = 6
 
     private var clampedValue: CGFloat { max(0, min(1, CGFloat(value))) }
@@ -3883,25 +3884,30 @@ private struct PeakAwareBar: View {
         return max(0, min(1, CGFloat(peakShare)))
     }
 
+    /// 可买到部分：橙色。用固定色而非渐变 —— 渐变在这里会与红段混淆。
+    private static let usableTint = Color(red: 0.98, green: 0.62, blue: 0.16)
+    /// 买不到部分：正红，与橙色对比明显。
+    private static let shortfallTint = Color(red: 0.86, green: 0.18, blue: 0.16)
+
     var body: some View {
         GeometryReader { proxy in
             let totalWidth = proxy.size.width * clampedValue
-            let peakWidth = totalWidth * clampedShare
+            let shortfallWidth = totalWidth * clampedShare
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.secondary.opacity(0.18))
 
                 HStack(spacing: 0) {
-                    // 基准段：按低谷价的购买力。
-                    Rectangle()
-                        .fill(baseTint)
-                        .frame(width: max(0, totalWidth - peakWidth))
-                    // 高峰段：被加价吃掉的部分。
-                    if peakWidth > 0 {
+                    // 左段：高峰时段损失掉的部分。
+                    if shortfallWidth > 0 {
                         Rectangle()
-                            .fill(peakTint)
-                            .frame(width: peakWidth)
+                            .fill(Self.shortfallTint)
+                            .frame(width: shortfallWidth)
                     }
+                    // 右段：实际可买到的部分。
+                    Rectangle()
+                        .fill(Self.usableTint)
+                        .frame(width: max(0, totalWidth - shortfallWidth))
                 }
                 .clipShape(Capsule())
                 .animation(.easeOut(duration: 0.25), value: clampedValue)
@@ -3967,6 +3973,15 @@ private struct GoModelDetailSheet: View {
                             .foregroundStyle(peakTint)
                     }
                 }
+                // API 自带的简介：解释这个模型的定位，比逐项列字段更省事。
+                if let description = model.description, !description.isEmpty {
+                    Text(description)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(3)
+                        .padding(.top, 2)
+                }
             }
             Spacer()
             Button(tr("Done", "完成")) { dismiss() }
@@ -4022,12 +4037,13 @@ private struct GoModelDetailSheet: View {
                            model.peakHoursShare * 100)
                 )
                 row(
-                    tr("Weekly average multiplier", "周平均倍率"),
-                    String(format: "%.4f×", model.averageMultiplier)
+                    tr("Usable at peak", "高峰时段可得"),
+                    String(format: "%.0f%%", 100 / (model.peakFactor ?? 1)),
+                    tint: peakTint
                 )
                 Text(tr(
-                    "Base prices above are off-peak. During peak hours the same usage costs the multiplier times more, which is why part of the bar is red.",
-                    "上面的价格是低谷价。高峰时段同样的用量按倍率计价，所以条形上有一段标红。"
+                    "Base prices above are off-peak. During peak hours the same budget buys 1/N of the tokens, so the red part of the bar marks what you cannot get.",
+                    "上面的价格是低谷价。高峰时段同样的预算只能买到 1/N 的 token，条形上的红段就是买不到的那部分。"
                 ))
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
@@ -4054,7 +4070,6 @@ private struct GoModelDetailSheet: View {
     /// 能力 / 模态信息。字段缺失的条目不显示，避免一整列 `—`。
     private var capabilityRows: [(String, String)] {
         var rows: [(String, String)] = []
-        if let context = model.limit?.context { _ = context }
         if let family = model.family, !family.isEmpty {
             rows.append((tr("Family", "系列"), family))
         }
@@ -4089,6 +4104,9 @@ private struct GoModelDetailSheet: View {
                 }
                 if let featured = model.go?.featured {
                     row(tr("Featured", "推荐"), featured ? tr("Yes", "是") : tr("No", "否"))
+                }
+                if let openWeights = model.openWeights {
+                    row(tr("Open weights", "开源权重"), openWeights ? tr("Yes", "是") : tr("No", "否"))
                 }
             }
         }
@@ -4648,40 +4666,21 @@ private struct GoModelRow: View {
         return min(0.95, max(0.05, normalized * 0.90 + 0.05))
     }
 
-    /// 高峰时段在条形图上占的比例。
+    /// 高峰段在条形图上的占比。
     ///
-    /// 语义：这条购买力在高峰时段会被「加价倍数」吃掉一部分，所以条形右端
-    /// 那一段用红色标出，表示「这段时间你实际能买到的更少」。
-    /// 计算：`1 - 1/平均倍数` —— 平均加价 1.2083 → 高档段占 17.2%。
-    /// 用平均值而非峰值，是因为条形本身画的是全时段综合购买力。
+    /// 直接按倍率算，不做时间加权：倍率 ×N 表示高峰时段同样的钱只能买到
+    /// `1/N` 的量，所以「买不到的那部分」正好是 `1 - 1/N`。
+    /// ×2 → 红色占一半；×3 → 红色占 2/3；×5 → 红色占 4/5。
+    /// 将来服务端换成任何倍率都自动成立，无需改代码。
     private var peakSegmentShare: Double {
-        let avg = model.averageMultiplier
-        guard avg.isFinite, avg > 1 else { return 0 }
-        return min(0.9, max(0, 1 - 1 / avg))
+        guard let factor = model.peakFactor, factor.isFinite, factor > 1 else { return 0 }
+        return min(0.95, max(0, 1 - 1 / factor))
     }
 
-    /// 基准色：按归一化比例做绿 → 黄 → 红渐变（长条 = 划算 = 绿）。
-    private var baseTint: Color {
-        let t = min(1, max(0, ratio))
-        if t <= 0.5 {
-            let k = t / 0.5
-            return Color(
-                red: 0.85 + (0.95 - 0.85) * k,
-                green: 0.25 + (0.75 - 0.25) * k,
-                blue: 0.20 + (0.20 - 0.20) * k
-            )
-        }
-        let k = (t - 0.5) / 0.5
-        return Color(
-            red: 0.95 + (0.20 - 0.95) * k,
-            green: 0.75 + (0.78 - 0.75) * k,
-            blue: 0.20 + (0.35 - 0.20) * k
-        )
-    }
-
-    /// 高峰段颜色：红色，与 `baseTint` 的绿 / 黄明显区分，表示「这部分被加价吃掉」。
+    /// 高峰相关的红色标记：用于模型名、`↑×N` 角标和详情面板。
+    /// 与条形的红段同色，表示「涨价 / 买不到」。
     private var peakTint: Color {
-        Color(red: 0.85, green: 0.20, blue: 0.18)
+        Color(red: 0.86, green: 0.18, blue: 0.16)
     }
 
     /// 右端数值列。画条的行显示购买力（`free` / `out free` / `5M`）；
@@ -4741,8 +4740,6 @@ private struct GoModelRow: View {
                     PeakAwareBar(
                         value: ratio,
                         peakShare: peakSegmentShare,
-                        baseTint: baseTint,
-                        peakTint: peakTint,
                         height: 6
                     )
                     .frame(maxWidth: .infinity)

@@ -322,21 +322,7 @@ nonisolated struct OpenCodeGoModel: Codable, Identifiable, Sendable, Equatable {
         return price
     }
 
-    /// 所有倍率规则算出的「按周平均加价倍数」。
-    ///
-    /// 通用算法：把一周切成 7×24 个小时槽，逐槽判断命中哪条规则，
-    /// 取该槽的倍率，最后按槽数加权平均。这样：
-    /// - ×3 / ×5 / 任意 factor 都自动处理（不写死 2）
-    /// - 多条规则（不同时段不同倍率）也能正确叠加
-    /// - 未来出现新的 `when` 键时，无法识别的条件按「不命中」处理，不至于崩
-    ///
-    /// 无倍率规则时返回 1（不加价）。忽略节假日：API 没有节假日数据，
-    /// 工作日高峰占比会略微高估，对排序影响可忽略。
-    var averageMultiplier: Double {
-        OpenCodeGoMultiplierSchedule.averageMultiplier(for: cost?.multipliers)
-    }
-
-    /// 高峰时段的周占比（0...1），用于条形图分段着色。
+    /// 高峰时段的周占比（0...1），用于详情面板展示「每周高峰多少小时」。
     var peakHoursShare: Double {
         OpenCodeGoMultiplierSchedule.peakShare(for: cost?.multipliers)
     }
@@ -368,6 +354,7 @@ nonisolated enum OpenCodeGoMultiplierSchedule {
             let hour = index % 24
             // 同一槽命中多条规则时取最大倍率：加价按最不利的那条算，
             // 与「可能最贵」的直觉一致，也不会因为规则重叠而低估。
+            // 过滤掉非正数（0 / 负数无法解释为倍率），保留 <1 的折扣值。
             return multipliers
                 .filter { matches($0.when, weekday: weekday, hour: hour) }
                 .compactMap(\.factor)
@@ -376,17 +363,13 @@ nonisolated enum OpenCodeGoMultiplierSchedule {
         }
     }
 
-    /// 按周平均的加价倍数。无规则或全天等价时返回 1。
-    static func averageMultiplier(for multipliers: [OpenCodeGoModel.Cost.Multiplier]?) -> Double {
-        let factors = weeklyFactors(multipliers)
-        guard factors.contains(where: { $0 != 1 }) else { return 1 }
-        return factors.reduce(0, +) / Double(slotsPerWeek)
-    }
-
-    /// 存在加价的时段占整周的比例（0...1）。用于条形图分段着色。
+    /// 存在**加价**的时段占整周的比例（0...1）。用于详情面板的时长展示。
+    ///
+    /// 只统计 `> 1` 的槽：倍率语义是「相对基准价的倍数」，`0.5` 表示打折而非高峰。
+    /// 若将来服务端真的给出折扣型倍率，这里不会把它误算成高峰。
     static func peakShare(for multipliers: [OpenCodeGoModel.Cost.Multiplier]?) -> Double {
         let factors = weeklyFactors(multipliers)
-        let peakSlots = factors.filter { $0 != 1 }.count
+        let peakSlots = factors.filter { $0 > 1 }.count
         return Double(peakSlots) / Double(slotsPerWeek)
     }
 
@@ -603,18 +586,21 @@ final class OpenCodeGoModelsStore {
     }
 
     /// 手动 / 定时强制刷新。并发调用复用同一个任务。
+    ///
+    /// 注意不要把 `refreshTask = nil` 放在 `await` 之后：那段时间窗口里
+    /// 第二次调用会拿到一个**已完成**的 task 就直接返回，等于漏掉这次刷新。
+    /// 这里让任务自己在结束时清空引用，`await` 只负责等结果。
     func refresh() async {
         if let refreshTask {
             await refreshTask.value
             return
         }
         let task = Task { [weak self] in
-            guard let self else { return }
-            await self.performRefresh()
+            await self?.performRefresh()
+            self?.refreshTask = nil
         }
         refreshTask = task
         await task.value
-        refreshTask = nil
     }
 
     private func performRefresh() async {

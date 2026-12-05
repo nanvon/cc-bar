@@ -293,6 +293,100 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         XCTAssertEqual(OpenCodeGoModelsStore.refreshInterval, 5 * 3600)
     }
 
+    // MARK: - 倍率调度算法
+
+    /// 与 DeepSeek 官方文档一致：工作日 01–04 / 06–10 UTC，共 35 小时 / 168。
+    private var weekdayPeakMultipliers: [OpenCodeGoModel.Cost.Multiplier] {
+        func hour(_ gte: String?, _ lt: String?) -> OpenCodeGoModel.Cost.Multiplier.Clause {
+            OpenCodeGoModel.Cost.Multiplier.Clause(
+                utcDays: nil,
+                utcHours: OpenCodeGoModel.Cost.Multiplier.HourCondition(gte: gte, lt: lt),
+                any: nil,
+                all: nil
+            )
+        }
+        func window(_ start: String, _ end: String) -> OpenCodeGoModel.Cost.Multiplier.Clause {
+            OpenCodeGoModel.Cost.Multiplier.Clause(
+                utcDays: nil,
+                utcHours: nil,
+                any: nil,
+                all: [hour(start, nil), hour(nil, end)]
+            )
+        }
+        return [
+            OpenCodeGoModel.Cost.Multiplier(
+                factor: 2,
+                when: OpenCodeGoModel.Cost.Multiplier.When(
+                    utcDays: OpenCodeGoModel.Cost.Multiplier.DayCondition(
+                        `in`: ["mon", "tue", "wed", "thu", "fri"]
+                    ),
+                    any: [window("01:00", "04:00"), window("06:00", "10:00")],
+                    all: nil
+                )
+            )
+        ]
+    }
+
+    func testMultiplierScheduleMatchesDeepSeekPeakHours() {
+        // 5 天 × (3 + 4) 小时 = 35 槽，占 168 槽的 20.83%。
+        XCTAssertEqual(
+            OpenCodeGoMultiplierSchedule.peakShare(for: weekdayPeakMultipliers),
+            35.0 / 168.0,
+            accuracy: 0.0001
+        )
+    }
+
+    func testMultiplierScheduleMaxFactor() {
+        XCTAssertEqual(OpenCodeGoMultiplierSchedule.maxFactor(for: weekdayPeakMultipliers), 2)
+        XCTAssertNil(OpenCodeGoMultiplierSchedule.maxFactor(for: nil))
+        XCTAssertNil(OpenCodeGoMultiplierSchedule.maxFactor(for: []))
+    }
+
+    /// 有倍率的模型在详情里展示「高峰时段可得 1/N」；N 由数据驱动，不写死。
+    func testMultiplierFactorScalesShortfall() {
+        for factor in [2.0, 3.0, 5.0] {
+            let model = Self.model(factor: factor)
+            XCTAssertEqual(model.peakFactor, factor)
+            // 红段占比 = 1 - 1/factor（×2 → 一半，×3 → 2/3）。
+            XCTAssertEqual(1 - 1 / factor, 1 - 1 / model.peakFactor!, accuracy: 0.0001)
+        }
+    }
+
+    func testMultiplierScheduleIgnoresInvalidRules() {
+        XCTAssertEqual(OpenCodeGoMultiplierSchedule.peakShare(for: nil), 0)
+        XCTAssertEqual(OpenCodeGoMultiplierSchedule.peakShare(for: []), 0)
+        // factor 缺失 / 为 0 / 为负都不能产生高峰标记。
+        let bogus = [
+            OpenCodeGoModel.Cost.Multiplier(factor: nil, when: nil),
+            OpenCodeGoModel.Cost.Multiplier(factor: 0, when: nil),
+            OpenCodeGoModel.Cost.Multiplier(factor: -2, when: nil),
+        ]
+        XCTAssertEqual(OpenCodeGoMultiplierSchedule.peakShare(for: bogus), 0)
+        XCTAssertNil(OpenCodeGoMultiplierSchedule.maxFactor(for: bogus))
+    }
+
+    /// 构造一个只有倍率的最小模型，用于验证倍率相关纯逻辑。
+    private static func model(factor: Double) -> OpenCodeGoModel {
+        let json = """
+        {
+          "data": [{
+            "id": "probe",
+            "type": "chat",
+            "cost": {
+              "text": { "input": { "price": 1 }, "output": { "price": 2 } },
+              "multipliers": [{ "factor": \(factor) }]
+            }
+          }]
+        }
+        """
+        let result = OpenCodeGoModelsClient.parse(data: Data(json.utf8))
+        return (try? result.get())?.first ?? OpenCodeGoModel(
+            id: "fallback", name: nil, type: "chat", canonicalId: nil,
+            limit: nil, cost: nil, go: nil, family: nil, knowledge: nil,
+            releaseDate: nil, lastUpdated: nil, description: nil, openWeights: nil
+        )
+    }
+
     // MARK: - 购买力（含高峰倍率）
 
     func testEffectivePricesApplyPeakMultiplier() throws {
