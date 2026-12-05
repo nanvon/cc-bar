@@ -2501,9 +2501,14 @@ struct StatsTopBar<Detail: View>: View {
 
     /// 一行放不下时拆两行。可用宽度和一行宽度都来自探针；探针未测出前先按一行排，
     /// 避免常见的宽窗口首帧先闪一下两行。
+    ///
+    /// 余量：实测 `oneLineWidth` 会略小于真实渲染宽度 —— 撑宽层用 `fixedSize` 取
+    /// 最长标题的理想宽，而范围控件在真实布局里还会因 `uniformSegments` 骨架、
+    /// 字体度量差异再宽出一点。不加余量时会在临界宽度上误判成单行，把顶栏推到
+    /// 窗口外（右侧 `Custom` 被裁）。16pt 覆盖这点差异，代价是稍早切到两行。
     private var useTwoLines: Bool {
         guard showsRangeControls, availableWidth > 0, oneLineWidth > 0 else { return false }
-        return availableWidth < oneLineWidth
+        return availableWidth < oneLineWidth + 16
     }
 
     var body: some View {
