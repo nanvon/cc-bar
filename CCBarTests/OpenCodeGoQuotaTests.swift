@@ -172,10 +172,130 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         XCTAssertNil(OpenCodeGoQuotaClient.parse(root: usage(rolling: ["status": "ok"])))
     }
 
+    // MARK: - Go 模型与价格目录
+
+    private let modelsFixture = """
+    {
+      "object": "list",
+      "data": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "name": "DeepSeek V4.1 Flash 1017",
+          "type": "chat",
+          "canonical_id": "deepseek/deepseek-v4.1-flash-1017",
+          "limit": { "context": 1000000, "output": 384000 },
+          "cost": {
+            "text": {
+              "input": { "price": 0.15, "cache": { "read": 0.003 } },
+              "output": { "price": 0.6 }
+            },
+            "multipliers": [ { "factor": 2 } ]
+          },
+          "go": { "monthly_usage": { "go": 100, "go-plus": 200, "go-teams": 105 }, "featured": true }
+        },
+        {
+          "id": "jev-1.14",
+          "name": "Jev 1.14",
+          "type": "decision",
+          "limit": { "context": 64000, "output": null },
+          "cost": {
+            "text": {
+              "input": { "price": 0.042 },
+              "output": { "price": 0 }
+            }
+          },
+          "go": { "monthly_usage": { "go": 10, "go-plus": 40, "go-teams": 15 } }
+        },
+        {
+          "id": "iceman-contributor-free",
+          "name": "Iceman Contributor Free",
+          "type": "chat",
+          "cost": {
+            "text": {
+              "input": { "price": 0, "cache": { "read": 0 } },
+              "output": { "price": 0 }
+            }
+          },
+          "go": { "monthly_usage": { "go": 0, "go-plus": 0, "go-teams": 0 } }
+        }
+      ]
+    }
+    """
+
+    func testModelsParseFullEntry() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        XCTAssertEqual(models.count, 3)
+
+        let deepseek = try XCTUnwrap(models.first { $0.id == "deepseek-v4.1-flash" })
+        XCTAssertEqual(deepseek.displayName, "DeepSeek V4.1 Flash 1017")
+        XCTAssertEqual(deepseek.type, "chat")
+        XCTAssertEqual(deepseek.inputPrice, 0.15)
+        XCTAssertEqual(deepseek.outputPrice, 0.6)
+        XCTAssertEqual(deepseek.cacheReadPrice, 0.003)
+        XCTAssertEqual(deepseek.limit?.context, 1_000_000)
+        XCTAssertEqual(deepseek.limit?.output, 384_000)
+        XCTAssertEqual(deepseek.peakMultiplier, 2)
+        XCTAssertEqual(deepseek.go?.featured, true)
+    }
+
+    func testModelsParseTolerantOfMissingFields() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        // cache.read 缺失只让该字段为 nil，模型本身保留。
+        let jev = try XCTUnwrap(models.first { $0.id == "jev-1.14" })
+        XCTAssertNil(jev.cacheReadPrice)
+        XCTAssertEqual(jev.inputPrice, 0.042)
+        XCTAssertEqual(jev.outputPrice, 0)
+        // limit.output 为 JSON null 时不影响解析。
+        XCTAssertNil(jev.limit?.output)
+        XCTAssertEqual(jev.limit?.context, 64_000)
+        // 免费模型保留，价格读作 0 而不是 nil（0 = 免费，nil = 未标注）。
+        let free = try XCTUnwrap(models.first { $0.id == "iceman-contributor-free" })
+        XCTAssertEqual(free.outputPrice, 0)
+        XCTAssertEqual(free.cacheReadPrice, 0)
+    }
+
+    func testModelsTierAllowanceReadsHyphenatedKeys() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        let deepseek = try XCTUnwrap(models.first { $0.id == "deepseek-v4.1-flash" })
+
+        XCTAssertEqual(OpenCodeGoTier.go.monthlyAllowance(deepseek), 100)
+        XCTAssertEqual(OpenCodeGoTier.goPlus.monthlyAllowance(deepseek), 200)
+        XCTAssertEqual(OpenCodeGoTier.goTeams.monthlyAllowance(deepseek), 105)
+    }
+
+    func testModelsDisplayNameFallsBackToID() throws {
+        let json = """
+        { "data": [ { "id": "bare-model" } ] }
+        """
+        let result = OpenCodeGoModelsClient.parse(data: Data(json.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        XCTAssertEqual(models.count, 1)
+        XCTAssertEqual(models[0].displayName, "bare-model")
+        XCTAssertNil(models[0].outputPrice)
+        XCTAssertNil(OpenCodeGoTier.go.monthlyAllowance(models[0]))
+    }
+
+    func testModelsParseRejectsEmptyOrInvalidPayload() {
+        for payload in ["{}", "not json", #"{ "data": [] }"#, #"{ "data": [ { "id": "" } ] }"#] {
+            switch OpenCodeGoModelsClient.parse(data: Data(payload.utf8)) {
+            case .success(let models):
+                XCTFail("expected failure for payload \(payload), got \(models.count) models")
+            case .failure:
+                break
+            }
+        }
+    }
+
+    func testModelsRefreshIntervalIsFiveHours() {
+        XCTAssertEqual(OpenCodeGoModelsStore.refreshInterval, 5 * 3600)
+    }
+
     // MARK: - Helpers
 
-    private func usage(
-        rolling: [String: Any]? = nil,
+    private func usage(        rolling: [String: Any]? = nil,
         weekly: [String: Any]? = nil,
         monthly: [String: Any]? = nil
     ) -> [String: Any] {

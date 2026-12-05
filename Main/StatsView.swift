@@ -348,6 +348,8 @@ enum StatsViewMode: Hashable, CaseIterable {
     case projects
     /// 额度：当前周期卡 + 额度变化时间线（原 Cycles 与 Timeline 合并）。
     case quota
+    /// OpenCode Go 公开模型目录：每百万 token 单价与分套餐月额度。
+    case goModels
 
     /// 顶栏页面标题，与侧栏视图项同名。
     @MainActor
@@ -357,6 +359,7 @@ enum StatsViewMode: Hashable, CaseIterable {
         case .conversations: return tr("Conversations", "对话")
         case .projects: return tr("Projects", "项目")
         case .quota: return tr("Quota", "额度")
+        case .goModels: return tr("Go Models", "Go 模型")
         }
     }
 }
@@ -482,6 +485,9 @@ struct StatsView: View {
                         }
                         .onScrolledPastTop { canvasScrolled = $0 }
                     }
+                case .goModels:
+                    GoModelsView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -513,7 +519,7 @@ struct StatsView: View {
     /// 概览 / 额度页是卡片，静止时只靠间距与顶栏分开，内容滚到顶栏下方后才显示。
     private var showsTopBarDivider: Bool {
         switch viewMode {
-        case .conversations, .projects: return true
+        case .conversations, .projects, .goModels: return true
         case .overview, .quota: return canvasScrolled
         }
     }
@@ -541,7 +547,7 @@ struct StatsView: View {
             overviewContent(canvasWidth: canvasWidth, canvasHeight: canvasHeight, isWide: isWide)
         case .quota:
             quotaContent(isWide: isWide)
-        case .conversations, .projects:
+        case .conversations, .projects, .goModels:
             EmptyView()
         }
     }
@@ -797,6 +803,14 @@ struct StatsView: View {
                 ) {
                     viewMode = .quota
                 }
+                sidebarItem(
+                    english: "Go Models",
+                    chinese: "Go 模型",
+                    icon: "chart.bar.doc.horizontal",
+                    active: viewMode == .goModels
+                ) {
+                    viewMode = .goModels
+                }
             }
 
             Spacer()
@@ -880,6 +894,12 @@ struct StatsView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
         case .quota:
             EmptyView()
+        case .goModels:
+            GoModelsTopBarDetail()
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
         case .projects:
             if appState.usageService.isScanning, !appState.usageService.conversationAggregator.isEmpty {
                 HStack(spacing: 6) {
@@ -2470,7 +2490,8 @@ struct StatsTopBar<Detail: View>: View {
     /// 顶栏可用宽度的实测值。
     @State private var availableWidth: CGFloat = 0
 
-    private var showsRangeControls: Bool { mode != .quota }
+    /// 额度页没有时间范围概念；Go 模型页是远端公开目录，同样与用量时间无关。
+    private var showsRangeControls: Bool { mode != .quota && mode != .goModels }
 
     /// 一行放不下时拆两行。可用宽度和一行宽度都来自探针；探针未测出前先按一行排，
     /// 避免常见的宽窗口首帧先闪一下两行。
@@ -3831,5 +3852,379 @@ enum StatsFormatter {
 private extension Decimal {
     var doubleValue: Double {
         NSDecimalNumber(decimal: self).doubleValue
+    }
+}
+
+// MARK: - Go 模型与价格
+//
+// 见 docs/界面布局.md「Go 模型」。数据源是 OpenCode Go 的公开模型目录
+// (`GET https://opencode.ai/inference/go/v1/models`，无需鉴权)，由
+// `OpenCodeGoModelsStore` 持有：5 小时自动刷新 + 手动刷新，失败保留旧数据。
+// 本页与本地用量、额度周期都无关，所以不走概览 / 额度共用的画布，而是整页 + 内部滚动。
+
+/// 排序口径。条形长度与右侧数值始终取同一个口径，避免两套刻度。
+private enum GoModelSort: String, CaseIterable, Identifiable {
+    case output
+    case input
+    case allowance
+
+    var id: String { rawValue }
+
+    @MainActor
+    var label: String {
+        switch self {
+        case .output: return tr("Output $/M", "输出价")
+        case .input: return tr("Input $/M", "输入价")
+        case .allowance: return tr("Monthly", "月额度")
+        }
+    }
+
+    func value(for model: OpenCodeGoModel, tier: OpenCodeGoTier) -> Double? {
+        switch self {
+        case .output: return model.outputPrice
+        case .input: return model.inputPrice
+        case .allowance: return tier.monthlyAllowance(model)
+        }
+    }
+}
+
+/// 顶栏右侧的「N 个模型 · X 前更新」与刷新按钮。
+private struct GoModelsTopBarDetail: View {
+    private let store = OpenCodeGoModelsStore.shared
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let fetchedAt = store.fetchedAt {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    Text(verbatim: tr(
+                        "\(store.models.count) models · \(relativeAge(from: fetchedAt, now: context.date)) ago",
+                        "\(store.models.count) 个模型 · \(relativeAge(from: fetchedAt, now: context.date)) 前更新"
+                    ))
+                    .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(tr("Waiting for data", "等待数据"))
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                Task { await store.refresh() }
+            } label: {
+                if store.isRefreshing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(store.isRefreshing)
+            .help(tr("Refresh now", "立即刷新"))
+        }
+    }
+
+    @MainActor
+    private func relativeAge(from date: Date, now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return tr("\(seconds)s", "\(seconds) 秒") }
+        let minutes = seconds / 60
+        if minutes < 60 { return tr("\(minutes)m", "\(minutes) 分钟") }
+        let hours = minutes / 60
+        if hours < 24 { return tr("\(hours)h", "\(hours) 小时") }
+        return tr("\(hours / 24)d", "\(hours / 24) 天")
+    }
+}
+
+/// Go 模型页页面容器：首次进入按需拉取，可见期间每 5 小时刷新一次。
+private struct GoModelsView: View {
+    private let store = OpenCodeGoModelsStore.shared
+    @State private var sort: GoModelSort = .output
+
+    /// 档位是用户偏好，直接读写设置（跨启动保留），不再本地存一份 @State 去同步。
+    private var tier: Binding<OpenCodeGoTier> {
+        Binding(
+            get: { SettingsStore.shared.opencodeGoTier },
+            set: { SettingsStore.shared.opencodeGoTier = $0 }
+        )
+    }
+
+    var body: some View {
+        GoModelsPricingPanel(
+            store: store,
+            sort: $sort,
+            tier: tier
+        )
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
+        .task {
+            await store.refreshIfNeeded()
+            // 页面可见期间按间隔续刷；视图销毁时 task 自动取消，不会后台轮询。
+            while !Task.isCancelled {
+                let waited = (try? await Task.sleep(for: .seconds(OpenCodeGoModelsStore.refreshInterval))) != nil
+                guard waited else { break }
+                await store.refresh()
+            }
+        }
+    }
+}
+
+/// 面板主体：标题 + 排序 / 档位控件 + 模型行列表。
+private struct GoModelsPricingPanel: View {
+    let store: OpenCodeGoModelsStore
+    @Binding var sort: GoModelSort
+    @Binding var tier: OpenCodeGoTier
+
+    private var rows: [OpenCodeGoModel] {
+        OpenCodeGoModelRanking.rows(
+            models: store.models,
+            sort: sort,
+            tier: tier
+        )
+    }
+
+    /// 条形图的满宽基准：取当前口径下的最大值；全为 0 / 缺失时回落 1，避免除零。
+    private var scaleMax: Double {
+        max(rows.compactMap { sort.value(for: $0, tier: tier) }.max() ?? 0, 0)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            Divider()
+            content
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .ccPanel(cornerRadius: 12)
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(tr("Go models & pricing", "Go 模型与价格"))
+                .font(.system(size: 12.5, weight: .semibold))
+
+            Text(tr(
+                "Per million tokens, from the public model catalog.",
+                "每百万 token 单价，取自公开模型目录。"
+            ))
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+
+            Spacer(minLength: 8)
+
+            SegmentedBar(items: GoModelSort.allCases, label: { $0.label }, selection: $sort)
+            SegmentedBar(
+                items: OpenCodeGoTier.allCases,
+                label: { $0.displayName },
+                selection: $tier
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if rows.isEmpty {
+            emptyState
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, model in
+                        if index > 0 {
+                            Divider().opacity(0.5)
+                        }
+                        GoModelRow(
+                            model: model,
+                            sort: sort,
+                            tier: tier,
+                            scaleMax: scaleMax
+                        )
+                    }
+                }
+            }
+            // 内层滚动，不与页面级 ScrollView 嵌套：本页是整页布局，不套画布滚动。
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "chart.bar.doc.horizontal")
+                .font(.system(size: 24))
+                .foregroundStyle(.tertiary)
+            if store.isRefreshing {
+                Text(tr("Loading model catalog…", "正在加载模型目录…"))
+                    .font(.system(size: 12, weight: .medium))
+            } else if let error = store.lastError {
+                Text(tr("Could not load model catalog", "无法加载模型目录"))
+                    .font(.system(size: 12, weight: .medium))
+                Text(PrivacyDisplay.error(error))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                Button(tr("Retry", "重试")) {
+                    Task { await store.refresh() }
+                }
+                .controlSize(.small)
+            } else {
+                Text(tr("No model data yet", "暂无模型数据"))
+                    .font(.system(size: 12, weight: .medium))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 单个模型：两行布局 —— 第一行名称 / 类型 / 条形 / 当前口径数值，
+/// 第二行输入价、输出价、缓存读取价与所选档位月额度。
+private struct GoModelRow: View {
+    let model: OpenCodeGoModel
+    let sort: GoModelSort
+    let tier: OpenCodeGoTier
+    let scaleMax: Double
+
+    /// 条形比例；缺失或全为 0 时按 0 处理（免费模型显示空条）。
+    private var ratio: Double {
+        guard let value = sort.value(for: model, tier: tier), value > 0, scaleMax > 0 else { return 0 }
+        return min(1, value / scaleMax)
+    }
+
+    private var leadValue: String {
+        GoModelsPriceFormat.value(sort.value(for: model, tier: tier), isCurrency: true)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 10) {
+                Text(model.displayName)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 200, alignment: .leading)
+                    .layoutPriority(1)
+
+                Text(model.type ?? "—")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(Color.secondary.opacity(0.14))
+                    )
+
+                if let multiplier = model.peakMultiplier, multiplier != 1 {
+                    Text(verbatim: "×\(GoModelsPriceFormat.plain(multiplier))")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .help(tr(
+                            "Peak-hour multiplier applies to this model's price.",
+                            "该模型在高峰时段按此倍数计价。"
+                        ))
+                }
+
+                ProgressBar(value: ratio, tint: .opencodeAccent, height: 6)
+                    .frame(maxWidth: .infinity)
+
+                Text(leadValue)
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                    .frame(width: 68, alignment: .trailing)
+            }
+
+            // 第二行的四个价格 + 右端 ctx。用单行 HStack + 固定的行内间距；
+            // 不给子项 fixedSize，避免总宽超出时被 SwiftUI 挤成第二行。
+            HStack(spacing: 14) {
+                detail(label: tr("in", "输入"), value: model.inputPrice)
+                detail(label: tr("out", "输出"), value: model.outputPrice)
+                detail(label: tr("cache", "缓存"), value: model.cacheReadPrice)
+                // 档位已在面板顶部选择，行内只写「quota」，不重复档位名。
+                detail(label: tr("quota", "额度"), value: tier.monthlyAllowance(model))
+
+                Spacer(minLength: 12)
+
+                if let context = model.limit?.context {
+                    Text(verbatim: "ctx \(StatsFormatter.compactToken(context))")
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            .lineLimit(1)
+        }
+        .padding(.vertical, 7)
+        .help(tooltip)
+    }
+
+    /// 第二行的「标签 + 值」。值区按内容取宽，不做 fixedSize：
+    /// 行整体允许压缩，避免总宽超出时被拆到下一行。
+    private func detail(label: String, value: Double?) -> some View {
+        HStack(spacing: 3) {
+            Text(label)
+                .foregroundStyle(.tertiary)
+            Text(GoModelsPriceFormat.value(value, isCurrency: true))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .font(.system(size: 10.5))
+    }
+
+    private var tooltip: String {
+        var parts: [String] = []
+        if let canonical = model.canonicalId { parts.append(canonical) }
+        if let context = model.limit?.context { parts.append(tr("context \(context)", "上下文 \(context)")) }
+        if let output = model.limit?.output { parts.append(tr("max output \(output)", "最大输出 \(output)")) }
+        if let multiplier = model.peakMultiplier, multiplier != 1 {
+            parts.append(tr("peak multiplier ×\(GoModelsPriceFormat.plain(multiplier))", "高峰倍率 ×\(GoModelsPriceFormat.plain(multiplier))"))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// 排序与格式化。拆成纯逻辑便于单测：排序稳定、缺失值一律排在最后。
+private enum OpenCodeGoModelRanking {
+    static func rows(
+        models: [OpenCodeGoModel],
+        sort: GoModelSort,
+        tier: OpenCodeGoTier
+    ) -> [OpenCodeGoModel] {
+        models.sorted { lhs, rhs in
+            let left = sort.value(for: lhs, tier: tier)
+            let right = sort.value(for: rhs, tier: tier)
+            switch (left, right) {
+            case let (l?, r?):
+                if l != r { return l > r }
+            case (nil, _?):
+                return false
+            case (_?, nil):
+                return true
+            case (nil, nil):
+                break
+            }
+            // 同价按名称，保证每次渲染顺序稳定。
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+}
+
+/// 价格文案：小额保留 4 位（0.0028），常规去尾零（15 / 4.4 / 0.15），缺失显示 `—`。
+private enum GoModelsPriceFormat {
+    static func value(_ value: Double?, isCurrency: Bool) -> String {
+        guard let value, value.isFinite else { return "—" }
+        let text = plain(value)
+        return isCurrency ? "$\(text)" : text
+    }
+
+    static func plain(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
+        if value == 0 { return "0" }
+        if abs(value) < 0.01 { return String(format: "%.4f", value) }
+        var text = String(format: "%.2f", value)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text
     }
 }

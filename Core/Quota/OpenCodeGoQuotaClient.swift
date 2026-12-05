@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// OpenCode Go 订阅额度：`GET https://opencode.ai/zen/go/v1/usage`，Bearer 为 OpenCode Go 的 API key。
 /// 响应 `usage.{rolling,weekly,monthly}.{status, percent, resetsAt}`，`percent` 是 0～100 的已用比例。
@@ -123,5 +124,316 @@ nonisolated enum OpenCodeGoQuotaClient {
         if let date = formatter.date(from: string) { return date }
         formatter.formatOptions = [.withInternetDateTime]
         return formatter.date(from: string)
+    }
+}
+
+// MARK: - Go 模型与价格目录
+//
+// `GET https://opencode.ai/inference/go/v1/models`，**无需鉴权**，公开元数据。
+// 只有这一个端点和上面的额度端点同属 OpenCode Go，因此一并放在本文件，避免新增
+// 源文件去改 `ccbar.xcodeproj/project.pbxproj`（上游更新时最容易冲突的文件）。
+//
+// 响应 `{ object: "list", data: [Model] }`，每个模型带 token 单价、上下文上限和
+// 分套餐的月额度（`go.monthly_usage.{go,go-plus,go-teams}`）。端点没有列入官方
+// 公开 API，字段按实测响应建模，全部可选、容错解析；缺字段只丢该字段，不丢整个模型。
+
+/// OpenCode Go 的一个模型及其公开定价元数据。
+nonisolated struct OpenCodeGoModel: Codable, Identifiable, Sendable, Equatable {
+    /// 每百万 token 的美元单价。字段层级与响应一致，全部可缺省。
+    struct Cost: Codable, Sendable, Equatable {
+        struct Text: Codable, Sendable, Equatable {
+            struct Input: Codable, Sendable, Equatable {
+                struct Cache: Codable, Sendable, Equatable {
+                    /// 缓存命中的读取单价；免费 / 未标注的模型可能没有这一项。
+                    let read: Double?
+                }
+
+                let price: Double?
+                let cache: Cache?
+            }
+
+            struct Output: Codable, Sendable, Equatable {
+                let price: Double?
+            }
+
+            let input: Input?
+            let output: Output?
+        }
+
+        /// 时段倍率（如东八区工作日高峰 ×2）。`when` 结构复杂且只用于标注，不解析。
+        struct Multiplier: Codable, Sendable, Equatable {
+            let factor: Double?
+        }
+
+        let text: Text?
+        let multipliers: [Multiplier]?
+    }
+
+    struct Limit: Codable, Sendable, Equatable {
+        let context: Int?
+        let output: Int?
+    }
+
+    struct Go: Codable, Sendable, Equatable {
+        /// 按套餐的月额度（美元）。三种档位用连字符键名，需要显式 CodingKeys。
+        struct MonthlyUsage: Codable, Sendable, Equatable {
+            let go: Double?
+            let goPlus: Double?
+            let goTeams: Double?
+
+            private enum CodingKeys: String, CodingKey {
+                case go
+                case goPlus = "go-plus"
+                case goTeams = "go-teams"
+            }
+        }
+
+        let monthlyUsage: MonthlyUsage?
+        let featured: Bool?
+
+        private enum CodingKeys: String, CodingKey {
+            case monthlyUsage = "monthly_usage"
+            case featured
+        }
+    }
+
+    let id: String
+    let name: String?
+    /// `chat` / `decision` / `embedding`。
+    let type: String?
+    let canonicalId: String?
+    let limit: Limit?
+    let cost: Cost?
+    let go: Go?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case type
+        case canonicalId = "canonical_id"
+        case limit
+        case cost
+        case go
+    }
+
+    /// 界面展示名；`name` 缺失时退回 `id`。
+    var displayName: String {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? id : trimmed
+    }
+
+    var inputPrice: Double? { cost?.text?.input?.price }
+    var outputPrice: Double? { cost?.text?.output?.price }
+    var cacheReadPrice: Double? { cost?.text?.input?.cache?.read }
+
+    /// 存在时段倍率时返回最大的那个倍率，用于行内 `×N` 角标。
+    var peakMultiplier: Double? {
+        cost?.multipliers?.compactMap(\.factor).max()
+    }
+}
+
+/// OpenCode Go 的套餐档位。API 不返回用户实际属于哪档，只能由用户手选。
+nonisolated enum OpenCodeGoTier: String, CaseIterable, Identifiable, Sendable {
+    case go
+    case goPlus
+    case goTeams
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .go: return "Go"
+        case .goPlus: return "Go Plus"
+        case .goTeams: return "Go Teams"
+        }
+    }
+
+    /// 该档位下这个模型的月额度（美元）；模型没有对应字段时为 nil。
+    func monthlyAllowance(_ model: OpenCodeGoModel) -> Double? {
+        guard let usage = model.go?.monthlyUsage else { return nil }
+        switch self {
+        case .go: return usage.go
+        case .goPlus: return usage.goPlus
+        case .goTeams: return usage.goTeams
+        }
+    }
+}
+
+/// `inference/go/v1/models` 的取数与解析。无需 API key。
+nonisolated enum OpenCodeGoModelsClient {
+    private static let modelsURL = URL(string: "https://opencode.ai/inference/go/v1/models")!
+
+    static func fetch(session: URLSession? = nil) async -> Result<[OpenCodeGoModel], QuotaError> {
+        var request = URLRequest(url: modelsURL)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("cc-bar", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 15
+
+        let data: Data
+        do {
+            let (body, response) = try await NetworkProxy.data(for: request, session: session)
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(.transport("non-http response"))
+            }
+            guard (200...299).contains(http.statusCode) else {
+                let msg = String(data: body, encoding: .utf8) ?? "status \(http.statusCode)"
+                return .failure(.http(http.statusCode, msg))
+            }
+            data = body
+        } catch {
+            return .failure(.from(transport: error))
+        }
+
+        switch parse(data: data) {
+        case .success(let models):
+            return .success(models)
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    /// 单独拆出来便于单测：只关心 JSON 到模型的映射。
+    static func parse(data: Data) -> Result<[OpenCodeGoModel], QuotaError> {
+        let root: ModelsResponse
+        do {
+            root = try JSONDecoder().decode(ModelsResponse.self, from: data)
+        } catch {
+            return .failure(.decode("models response is not decodable: \(error.localizedDescription)"))
+        }
+        // `id` 是行身份，缺了就没法展示；其余字段缺失都保留该行。
+        let models = root.data.filter { !$0.id.isEmpty }
+        guard !models.isEmpty else {
+            return .failure(.decode("models response has no usable entries"))
+        }
+        return .success(models)
+    }
+
+    private struct ModelsResponse: Decodable {
+        let data: [OpenCodeGoModel]
+    }
+}
+
+/// Go 模型目录的内存状态与磁盘缓存。
+///
+/// 自动刷新间隔取 5 小时：价格变动远慢于额度，没必要跟着额度刷新链路走；
+/// 手动刷新随时可用，不受间隔限制。失败保留上次成功的数据，不清空页面。
+@Observable
+@MainActor
+final class OpenCodeGoModelsStore {
+    static let shared = OpenCodeGoModelsStore()
+
+    /// 自动刷新间隔。进入页面或页面可见期间到点才拉取，退出 App 不后台轮询。
+    static let refreshInterval: TimeInterval = 5 * 3600
+
+    private(set) var models: [OpenCodeGoModel] = []
+    private(set) var fetchedAt: Date?
+    private(set) var isRefreshing = false
+    private(set) var lastError: String?
+
+    private var refreshTask: Task<Void, Never>?
+
+    private init() {
+        let cached = OpenCodeGoModelsCache.load()
+        models = cached?.models ?? []
+        fetchedAt = cached?.fetchedAt
+    }
+
+    /// 缓存缺失或已超过 `refreshInterval` 时才联网。
+    func refreshIfNeeded() async {
+        guard !isRefreshing else { return }
+        if let fetchedAt, Date().timeIntervalSince(fetchedAt) < Self.refreshInterval, !models.isEmpty {
+            return
+        }
+        await refresh()
+    }
+
+    /// 手动 / 定时强制刷新。并发调用复用同一个任务。
+    func refresh() async {
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performRefresh()
+        }
+        refreshTask = task
+        await task.value
+        refreshTask = nil
+    }
+
+    private func performRefresh() async {
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        switch await OpenCodeGoModelsClient.fetch() {
+        case .success(let fetched):
+            models = fetched.sorted { lhs, rhs in
+                let left = lhs.outputPrice ?? -.infinity
+                let right = rhs.outputPrice ?? -.infinity
+                if left != right { return left > right }
+                return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+            }
+            fetchedAt = Date()
+            lastError = nil
+            AppLog.info(.pricing, "go models refreshed count=\(fetched.count)")
+            if let fetchedAt {
+                OpenCodeGoModelsCache.save(models: models, fetchedAt: fetchedAt)
+            }
+        case .failure(let error):
+            lastError = error.description
+            AppLog.warn(.pricing, "go models refresh failed: \(error.description)")
+        }
+    }
+}
+
+/// `opencode-go-models.json` 磁盘缓存，风格对齐 `Core/Storage/QuotaCache.swift`。
+nonisolated enum OpenCodeGoModelsCache {
+    private static let fileName = "opencode-go-models.json"
+    private static let bundleDirectory = "CCBar"
+    private static let currentVersion = 1
+
+    private struct Payload: Codable {
+        var version: Int
+        var fetchedAt: Date
+        var models: [OpenCodeGoModel]
+    }
+
+    static func load() -> (models: [OpenCodeGoModel], fetchedAt: Date)? {
+        guard let data = try? Data(contentsOf: cacheFileURL()),
+              let payload = try? JSONDecoder().decode(Payload.self, from: data),
+              payload.version == currentVersion,
+              !payload.models.isEmpty
+        else { return nil }
+        return (payload.models, payload.fetchedAt)
+    }
+
+    static func save(models: [OpenCodeGoModel], fetchedAt: Date) {
+        // 编码与写盘移出主线程：37 条模型 + 原子写不值得占用 MainActor。
+        let payload = Payload(version: currentVersion, fetchedAt: fetchedAt, models: models)
+        let url = cacheFileURL()
+        Task.detached(priority: .utility) {
+            do {
+                let dir = url.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(payload)
+                try data.write(to: url, options: [.atomic])
+            } catch {
+                AppLog.warn(.pricing, "go models cache write failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    static func cacheFileURL() -> URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support", isDirectory: true)
+        return support
+            .appendingPathComponent(bundleDirectory, isDirectory: true)
+            .appendingPathComponent(fileName, isDirectory: false)
     }
 }
