@@ -130,8 +130,13 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
     /// `refreshIfNeeded` 判断，避免页面自己再写一份 24 小时 / 失败退避逻辑。
     ///
     /// 例外：从旧版本升上来的缓存只有计价 rates、没有 provider 目录，此时即使没到
-    /// 24 小时也要补拉一次，否则页面会一直空着（`refreshSource` 同时会忽略 ETag，
-    /// 保证这次拿到的是 200 而不是 304）。
+    /// 24 小时也要补拉一次，否则页面会一直空着。
+    ///
+    /// 两个细节：
+    /// - 补拉期间**不绕过 429 退避**：`refreshSource` 仍会检查 `failedAt`，
+    ///   被限流后切 provider 不会立刻重试（`AGENTS.md` 要求）。
+    /// - 补拉时忽略 ETag。目录为空说明这份缓存里没有展示数据，收到 304 只会
+    ///   把「空目录」标成新鲜，永远补不上。
     func refreshIfNeededAndWait() async {
         let missingCatalogs = state.withLock { catalog in
             (catalog.pending ?? catalog.active).modelsDev.providerCatalogs.isEmpty
@@ -144,12 +149,21 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
         }
     }
 
-    /// 「模型」页手动刷新：只强制刷新 models.dev 源（展示目录来自它），
-    /// 不连带重下 LiteLLM —— 那份只服务计价，点一下页面刷新没有必要一起重拉。
-    func forceRefreshModelsDevCatalog(ignoresETag: Bool = false) async -> Bool {
+    /// 「模型」页刷新：只刷 models.dev 源（展示目录来自它），不连带重下 LiteLLM ——
+    /// 那份只服务计价，切一次页面没必要一起重拉。
+    ///
+    /// - Parameters:
+    ///   - ignoresETag: 目录为空时传 true。空目录配 304 会一直补不上展示数据。
+    ///   - respectsFailureCooldown: 自动触发（切 provider、升级补拉）传 true，
+    ///     遵守 429 / 失败退避；用户点「刷新」按钮传 false，允许手动重试。
+    func forceRefreshModelsDevCatalog(
+        ignoresETag: Bool = false,
+        respectsFailureCooldown: Bool = true
+    ) async -> Bool {
         #if DEBUG
         if testOverridesStorage.withLock({ $0.networkDisabled }) { return false }
         #endif
+        if respectsFailureCooldown, isModelsDevInCooldown() { return false }
         while !beginRefresh() {
             await waitForRefreshCompletion()
         }
@@ -162,6 +176,15 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
         )
         refreshRunning.withLock { $0 = false }
         return succeeded
+    }
+
+    /// models.dev 源是否仍在失败冷却期内。
+    private func isModelsDevInCooldown(now: Date = Date()) -> Bool {
+        state.withLock { catalog in
+            let source = (catalog.pending ?? catalog.active).modelsDev
+            guard let failedAt = source.failedAt else { return false }
+            return now.timeIntervalSince(failedAt) < failureRetryInterval
+        }
     }
 
     /// 展示目录的最新快照（pending 优先）。只读，不提交扫描边界。
@@ -488,12 +511,18 @@ final class ModelsCatalogStore {
         await task.value
     }
 
-    /// 强制重拉 models.dev 目录，然后重读快照。
+    /// 用户主动刷新：绕过失败冷却，并允许忽略 ETag。
+    ///
+    /// 目录仍为空时必须忽略 ETag —— 否则服务端返回 304，这次刷新会被当成成功，
+    /// 但展示数据依然不存在，用户点多少次「重试」都补不上。
     private func performRefresh() async {
         isRefreshing = true
         defer { isRefreshing = false }
 
-        _ = await PricingCatalogStore.shared.forceRefreshModelsDevCatalog()
+        _ = await PricingCatalogStore.shared.forceRefreshModelsDevCatalog(
+            ignoresETag: catalogs.isEmpty,
+            respectsFailureCooldown: false
+        )
         reloadFromSnapshot()
     }
 

@@ -571,6 +571,36 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         XCTAssertEqual(ModelCatalogSource.commandcode.rawValue, "commandcode")
     }
 
+    /// 缓存编解码策略必须成对：`save` 用 `.iso8601`，`load` 也必须是 `.iso8601`。
+    /// 只用默认 decoder 会期望数字时间戳，把自己写出的缓存当成 miss，
+    /// 表现是每次重启都重新联网、离线时页面为空。
+    func testGoModelsCacheRoundTripsWithISO8601Dates() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        let fetchedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let data = try OpenCodeGoModelsCache.encodeForTesting(models, fetchedAt: fetchedAt)
+        let decoded = try XCTUnwrap(OpenCodeGoModelsCache.decodeForTesting(data))
+        XCTAssertEqual(decoded.models.count, models.count)
+        XCTAssertEqual(decoded.models.first { $0.id == "deepseek-v4.1-flash" }?.peakFactor, 2)
+        // `.iso8601` 精确到秒，比较时容忍亚秒差。
+        XCTAssertEqual(decoded.fetchedAt.timeIntervalSince1970,
+                       fetchedAt.timeIntervalSince1970, accuracy: 1)
+
+        // 用默认解码策略读同一份数据会因为 `fetchedAt` 是字符串而失败。
+        // 这证明上面的往返确实覆盖了策略差异，而不是两边碰巧都能解。
+        XCTAssertThrowsError(try JSONDecoder().decode(CacheDateProbe.self, from: data))
+
+        // 版本不符按无缓存处理，避免旧结构混进新代码。
+        XCTAssertNil(try OpenCodeGoModelsCache.decodeForTesting(Data(#"{"version":1,"fetchedAt":"2026-01-01T00:00:00Z","models":[]}"#.utf8)))
+    }
+
+    /// 只用于证明「默认策略解不了这份数据」的最小探针。
+    private struct CacheDateProbe: Decodable {
+        var version: Int
+        var fetchedAt: Date
+    }
+
     // MARK: - Helpers
 
     private func usage(        rolling: [String: Any]? = nil,

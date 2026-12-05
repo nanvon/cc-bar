@@ -754,6 +754,27 @@ struct StatsView: View {
     }
 
     private var sidebar: some View {
+        // 导航组放进 ScrollView：17 行在最小窗口高度（内容区约 492pt）下会超出
+        // 约 90pt，原先被外层 `clipped()` 直接切掉，最下面的定价项点不到。
+        // 只滚动导航区，不滚动 `.regularMaterial` 背景。
+        ScrollView(.vertical) {
+            sidebarGroups
+                .padding(.horizontal, 12)
+                .padding(.vertical, 16)
+        }
+        .scrollIndicators(.automatic)
+        // 侧栏自己钉死宽度：外层虽然也给了 frame(width:)，但那是在 HStack 里、
+        // 可能因整行溢出而失效。这里再约束一次并把溢出的部分裁掉，
+        // 保证无论外部布局怎样，标签都不会被推出窗口左边缘。
+        .frame(width: MainWindowLayout.sidebarWidth - 24, alignment: .leading)
+        .frame(width: MainWindowLayout.sidebarWidth, alignment: .leading)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .clipped()
+        .background(.regularMaterial)
+    }
+
+    /// 侧栏的导航组。拆成独立视图，让外层只负责滚动与尺寸约束。
+    private var sidebarGroups: some View {
         VStack(alignment: .leading, spacing: 16) {
             sidebarGroup(title: "Agent", chinese: "Agent") {
                 ForEach(visibleServiceFilters, id: \.self) { item in
@@ -821,19 +842,8 @@ struct StatsView: View {
                     }
                 }
             }
-
-            Spacer()
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 16)
-        // 侧栏自己钉死宽度：外层虽然也给了 frame(width:)，但那是在 HStack 里、
-        // 可能因整行溢出而失效。这里再约束一次并把溢出的部分裁掉，
-        // 保证无论外部布局怎样，标签都不会被推出窗口左边缘。
-        .frame(width: MainWindowLayout.sidebarWidth - 24, alignment: .leading)
-        .frame(width: MainWindowLayout.sidebarWidth, alignment: .leading)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .clipped()
-        .background(.regularMaterial)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -4714,12 +4724,20 @@ private struct ModelsPricingPanel: View {
         .sheet(item: $detailModel) { model in
             CatalogDetailSheet(model: model, source: source)
         }
-        .onChange(of: source) { _, newSource in
-            // 月额度只属于 Go；切到别的数据源时把排序落回默认，避免出现空列表。
-            if !newSource.supportsTierAllowance, sort == .allowance {
-                sort = .blendedValue
-            }
-        }
+        // 月额度只属于 Go。除了切 provider 时归一化，**首次进入页面**也要归一化：
+        // 面板每次进入都是新建视图，此时 `.onChange` 不会触发；若会话里留着
+        // `.allowance`，models.dev 的所有行月额度都是 nil，会出现没有选中项、
+        // 没有条形、数值列全是 `—` 的空壳页面。
+        .onAppear { normalizeSort(for: source) }
+        .onChange(of: source) { _, newSource in normalizeSort(for: newSource) }
+    }
+
+    /// 当前数据源不支持的排序口径落回默认值。
+    /// 推迟一拍：`onAppear` 期间改 `@Binding` 会在视图更新中写状态，
+    /// SwiftUI 会报 "Modifying state during view update"。
+    private func normalizeSort(for source: ModelCatalogSource) {
+        guard !source.supportsTierAllowance, sort == .allowance else { return }
+        DispatchQueue.main.async { sort = .blendedValue }
     }
 
     private var header: some View {

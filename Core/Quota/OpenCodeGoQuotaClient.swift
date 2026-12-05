@@ -563,10 +563,16 @@ final class OpenCodeGoModelsStore {
     /// 自动刷新间隔。进入页面或页面可见期间到点才拉取，退出 App 不后台轮询。
     static let refreshInterval: TimeInterval = 5 * 3600
 
+    /// 429 退避时长。与 `PricingCatalogStore.failureRetryInterval` 保持一致：
+    /// 被限流后先等一段时间，不因为切页面或点刷新就立刻重试。
+    static let rateLimitBackoff: TimeInterval = 30 * 60
+
     private(set) var models: [OpenCodeGoModel] = []
     private(set) var fetchedAt: Date?
     private(set) var isRefreshing = false
     private(set) var lastError: String?
+    /// 429 退避截止时间。`AGENTS.md` 要求手动刷新也不得绕过限流。
+    private(set) var backoffUntil: Date?
 
     private var refreshTask: Task<Void, Never>?
 
@@ -576,13 +582,19 @@ final class OpenCodeGoModelsStore {
         fetchedAt = cached?.fetchedAt
     }
 
-    /// 缓存缺失或已超过 `refreshInterval` 时才联网。
+    /// 缓存缺失或已超过 `refreshInterval` 时才联网。退避期内直接跳过。
     func refreshIfNeeded() async {
-        guard !isRefreshing else { return }
+        guard !isRefreshing, !isBackingOff else { return }
         if let fetchedAt, Date().timeIntervalSince(fetchedAt) < Self.refreshInterval, !models.isEmpty {
             return
         }
         await refresh()
+    }
+
+    /// 手动刷新是否被 429 退避挡住。视图据此禁用按钮并显示剩余时间。
+    var isBackingOff: Bool {
+        guard let backoffUntil else { return false }
+        return backoffUntil > Date()
     }
 
     /// 手动 / 定时强制刷新。并发调用复用同一个任务。
@@ -591,6 +603,8 @@ final class OpenCodeGoModelsStore {
     /// 第二次调用会拿到一个**已完成**的 task 就直接返回，等于漏掉这次刷新。
     /// 这里让任务自己在结束时清空引用，`await` 只负责等结果。
     func refresh() async {
+        // 退避期内连手动刷新也不放行：429 是服务端限流，重试只会延长封禁。
+        guard !isBackingOff else { return }
         if let refreshTask {
             await refreshTask.value
             return
@@ -617,13 +631,19 @@ final class OpenCodeGoModelsStore {
             }
             fetchedAt = Date()
             lastError = nil
+            backoffUntil = nil
             AppLog.info(.pricing, "go models refreshed count=\(fetched.count)")
             if let fetchedAt {
                 OpenCodeGoModelsCache.save(models: models, fetchedAt: fetchedAt)
             }
         case .failure(let error):
             lastError = error.description
-            AppLog.warn(.pricing, "go models refresh failed: \(error.description)")
+            if error.isRateLimited {
+                backoffUntil = Date().addingTimeInterval(Self.rateLimitBackoff)
+                AppLog.warn(.pricing, "go models rate limited, backing off")
+            } else {
+                AppLog.warn(.pricing, "go models refresh failed: \(error.description)")
+            }
         }
     }
 }
@@ -642,13 +662,38 @@ nonisolated enum OpenCodeGoModelsCache {
         var models: [OpenCodeGoModel]
     }
 
-    static func load() -> (models: [OpenCodeGoModel], fetchedAt: Date)? {
-        guard let data = try? Data(contentsOf: cacheFileURL()),
-              let payload = try? JSONDecoder().decode(Payload.self, from: data),
+    /// 编解码策略。`save` / `load` 必须共用这一对，否则自己写出的缓存解不回来：
+    /// 只用默认 `JSONDecoder` 会期望数字时间戳，在 `fetchedAt` 处报 typeMismatch，
+    /// 被 `try?` 静默当成「没有缓存」——重启后 5 小时刷新策略失效，离线时页面为空。
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    /// 编解码往返，单测直接验证两边策略一致。
+    static func encodeForTesting(_ models: [OpenCodeGoModel], fetchedAt: Date) throws -> Data {
+        try makeEncoder().encode(Payload(version: currentVersion, fetchedAt: fetchedAt, models: models))
+    }
+
+    static func decodeForTesting(_ data: Data) throws -> (models: [OpenCodeGoModel], fetchedAt: Date)? {
+        guard let payload = try? makeDecoder().decode(Payload.self, from: data),
               payload.version == currentVersion,
               !payload.models.isEmpty
         else { return nil }
         return (payload.models, payload.fetchedAt)
+    }
+
+    static func load() -> (models: [OpenCodeGoModel], fetchedAt: Date)? {
+        guard let data = try? Data(contentsOf: cacheFileURL()) else { return nil }
+        return try? decodeForTesting(data)
     }
 
     static func save(models: [OpenCodeGoModel], fetchedAt: Date) {
@@ -659,10 +704,7 @@ nonisolated enum OpenCodeGoModelsCache {
             do {
                 let dir = url.deletingLastPathComponent()
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                encoder.dateEncodingStrategy = .iso8601
-                let data = try encoder.encode(payload)
+                let data = try makeEncoder().encode(payload)
                 try data.write(to: url, options: [.atomic])
             } catch {
                 AppLog.warn(.pricing, "go models cache write failed: \(error.localizedDescription)")
