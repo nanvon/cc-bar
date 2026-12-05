@@ -348,6 +348,8 @@ enum StatsViewMode: Hashable, CaseIterable {
     case projects
     /// 额度：当前周期卡 + 额度变化时间线（原 Cycles 与 Timeline 合并）。
     case quota
+    /// 模型目录：OpenCode Go 公开端点 + models.dev 的 Claude / Codex / Gemini / Command Code。
+    case models
 
     /// 顶栏页面标题，与侧栏视图项同名。
     @MainActor
@@ -357,6 +359,7 @@ enum StatsViewMode: Hashable, CaseIterable {
         case .conversations: return tr("Conversations", "对话")
         case .projects: return tr("Projects", "项目")
         case .quota: return tr("Quota", "额度")
+        case .models: return tr("Models", "模型")
         }
     }
 }
@@ -482,6 +485,9 @@ struct StatsView: View {
                         }
                         .onScrolledPastTop { canvasScrolled = $0 }
                     }
+                case .models:
+                    ModelsView(source: $session.modelsSource, sort: $session.modelsSort)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -513,7 +519,7 @@ struct StatsView: View {
     /// 概览 / 额度页是卡片，静止时只靠间距与顶栏分开，内容滚到顶栏下方后才显示。
     private var showsTopBarDivider: Bool {
         switch viewMode {
-        case .conversations, .projects: return true
+        case .conversations, .projects, .models: return true
         case .overview, .quota: return canvasScrolled
         }
     }
@@ -541,7 +547,7 @@ struct StatsView: View {
             overviewContent(canvasWidth: canvasWidth, canvasHeight: canvasHeight, isWide: isWide)
         case .quota:
             quotaContent(isWide: isWide)
-        case .conversations, .projects:
+        case .conversations, .projects, .models:
             EmptyView()
         }
     }
@@ -748,6 +754,27 @@ struct StatsView: View {
     }
 
     private var sidebar: some View {
+        // 导航组放进 ScrollView：17 行在最小窗口高度（内容区约 492pt）下会超出
+        // 约 90pt，原先被外层 `clipped()` 直接切掉，最下面的定价项点不到。
+        // 只滚动导航区，不滚动 `.regularMaterial` 背景。
+        ScrollView(.vertical) {
+            sidebarGroups
+                .padding(.horizontal, 12)
+                .padding(.vertical, 16)
+        }
+        .scrollIndicators(.automatic)
+        // 侧栏自己钉死宽度：外层虽然也给了 frame(width:)，但那是在 HStack 里、
+        // 可能因整行溢出而失效。这里再约束一次并把溢出的部分裁掉，
+        // 保证无论外部布局怎样，标签都不会被推出窗口左边缘。
+        .frame(width: MainWindowLayout.sidebarWidth - 24, alignment: .leading)
+        .frame(width: MainWindowLayout.sidebarWidth, alignment: .leading)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .clipped()
+        .background(.regularMaterial)
+    }
+
+    /// 侧栏的导航组。拆成独立视图，让外层只负责滚动与尺寸约束。
+    private var sidebarGroups: some View {
         VStack(alignment: .leading, spacing: 16) {
             sidebarGroup(title: "Agent", chinese: "Agent") {
                 ForEach(visibleServiceFilters, id: \.self) { item in
@@ -799,18 +826,24 @@ struct StatsView: View {
                 }
             }
 
-            Spacer()
+            // 定价类视图单独成组：它不属于「用量统计」，数据来自远端公开目录，
+            // 与本地日志和额度周期都无关。每个数据源各占一项，直接点套餐名切换，
+            // 不再在页内再放一层 provider 分段控件。
+            sidebarGroup(title: "Pricing", chinese: "定价") {
+                ForEach(ModelCatalogSource.allCases) { source in
+                    sidebarItem(
+                        english: source.label,
+                        chinese: source.label,
+                        icon: "chart.bar.doc.horizontal",
+                        active: viewMode == .models && session.modelsSource == source
+                    ) {
+                        session.modelsSource = source
+                        viewMode = .models
+                    }
+                }
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 16)
-        // 侧栏自己钉死宽度：外层虽然也给了 frame(width:)，但那是在 HStack 里、
-        // 可能因整行溢出而失效。这里再约束一次并把溢出的部分裁掉，
-        // 保证无论外部布局怎样，标签都不会被推出窗口左边缘。
-        .frame(width: MainWindowLayout.sidebarWidth - 24, alignment: .leading)
-        .frame(width: MainWindowLayout.sidebarWidth, alignment: .leading)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .clipped()
-        .background(.regularMaterial)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -886,6 +919,12 @@ struct StatsView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
         case .quota:
             EmptyView()
+        case .models:
+            ModelsTopBarDetail(source: session.modelsSource)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
         case .projects:
             if appState.usageService.isScanning, !appState.usageService.conversationAggregator.isEmpty {
                 HStack(spacing: 6) {
@@ -2476,7 +2515,8 @@ struct StatsTopBar<Detail: View>: View {
     /// 顶栏可用宽度的实测值。
     @State private var availableWidth: CGFloat = 0
 
-    private var showsRangeControls: Bool { mode != .quota }
+    /// 额度页没有时间范围概念；模型页是远端公开目录，同样与用量时间无关。
+    private var showsRangeControls: Bool { mode != .quota && mode != .models }
 
     /// 一行放不下时拆两行。可用宽度和一行宽度都来自探针；探针未测出前先按一行排，
     /// 避免常见的宽窗口首帧先闪一下两行。
@@ -3837,10 +3877,1368 @@ enum StatsFormatter {
     }
 }
 
+/// 购买力条形图。
+///
+/// 长度表达「1 美元买到的 token 数」，颜色强化同一件事：
+/// **短条（贵）偏红 → 长条（划算）偏绿**。颜色由这根条自己的归一化值决定，
+/// 不是条内从左到右的渐变，所以同一条永远是同一种色调。
+/// - 有高峰倍率的模型额外拆出一段**深红**，宽度 = `1 - 1/倍率`（×2 正好一半），
+///   表示高峰时段买不到的那部分，固定在最左侧。
+/// - 无高峰倍率的模型整条就是按购买力取的颜色。
+private struct PeakAwareBar: View {
+    /// 总长度（0...1），已按 Min-Max 归一化到 0.05...0.95。
+    let value: Double
+    /// 短缺段占总长的比例（0...1）。0 表示没有高峰加价。
+    let peakShare: Double
+    var height: CGFloat = 6
+
+    private var clampedValue: CGFloat { max(0, min(1, CGFloat(value))) }
+    private var clampedShare: CGFloat {
+        guard peakShare > 0, clampedValue > 0 else { return 0 }
+        return max(0, min(1, CGFloat(peakShare)))
+    }
+
+    /// 购买力取色：把归一化值（已压缩在 0.05...0.95）还原成 0...1，
+    /// 依次经过 红 → 橙 → 黄 → 绿。用分段线性插值而不是 `LinearGradient`，
+    /// 因为这里要的是「整条一个颜色」，不是条内渐变。
+    private var usableTint: Color {
+        let t = normalizedColourPosition
+        let stops: [(position: Double, rgb: (Double, Double, Double))] = [
+            (0.00, (0.94, 0.35, 0.24)),   // 珊瑚红：同批里最贵
+            (0.45, (0.96, 0.62, 0.20)),   // 橙
+            (0.70, (0.97, 0.85, 0.28)),   // 黄
+            (1.00, (0.34, 0.78, 0.40)),   // 绿：同批里最划算
+        ]
+        guard let upperIndex = stops.firstIndex(where: { t <= $0.position }) else {
+            let last = stops[stops.count - 1].rgb
+            return Color(red: last.0, green: last.1, blue: last.2)
+        }
+        if upperIndex == 0 {
+            let first = stops[0].rgb
+            return Color(red: first.0, green: first.1, blue: first.2)
+        }
+        let lower = stops[upperIndex - 1]
+        let upper = stops[upperIndex]
+        let span = upper.position - lower.position
+        let fraction = span > 0 ? (t - lower.position) / span : 0
+        let r = lower.rgb.0 + (upper.rgb.0 - lower.rgb.0) * fraction
+        let g = lower.rgb.1 + (upper.rgb.1 - lower.rgb.1) * fraction
+        let b = lower.rgb.2 + (upper.rgb.2 - lower.rgb.2) * fraction
+        return Color(red: r, green: g, blue: b)
+    }
+
+    /// 把 0.05...0.95 的条长还原成 0...1 的颜色位置，让最短的条取到红端、
+    /// 最长的条取到绿端，中间按真实差值比例分布。
+    private var normalizedColourPosition: Double {
+        let raw = Double(clampedValue)
+        return min(1, max(0, (raw - 0.05) / 0.90))
+    }
+
+    /// 高峰买不到的部分：暗酒红。刻意比购买力红端更暗、更偏紫，
+    /// 这样「本身很贵」和「高峰被扣掉一半」在同一行里也能一眼分开。
+    private static let shortfallTint = Color(red: 0.55, green: 0.06, blue: 0.16)
+
+    var body: some View {
+        GeometryReader { proxy in
+            let totalWidth = proxy.size.width * clampedValue
+            let shortfallWidth = totalWidth * clampedShare
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.18))
+
+                HStack(spacing: 0) {
+                    // 左段：高峰时段损失掉的部分。
+                    if shortfallWidth > 0 {
+                        Rectangle()
+                            .fill(Self.shortfallTint)
+                            .frame(width: shortfallWidth)
+                    }
+                    // 右段：实际可买到的部分，按购买力上色。
+                    Rectangle()
+                        .fill(usableTint)
+                        .frame(width: max(0, totalWidth - shortfallWidth))
+                }
+                .clipShape(Capsule())
+                .animation(.easeOut(duration: 0.25), value: clampedValue)
+            }
+        }
+        .frame(height: height)
+    }
+}
+/// 模型详情面板：点击行后弹出，把该模型抓到的全部字段按「价格 / 高峰 / 限制 / 能力 / 身份」
+/// 五组排版展示。列表行只放得下最关键的几个数字，这里是完整信息。
+private struct CatalogDetailSheet: View {
+    let model: CatalogRowModel
+    let source: ModelCatalogSource
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    pricingSection
+                    if model.peakFactor != nil {
+                        peakSection
+                    }
+                    limitsSection
+                    if !capabilityRows.isEmpty {
+                        capabilitySection
+                    }
+                    identitySection
+                }
+                .padding(18)
+            }
+        }
+        .frame(width: 460, height: 520)
+        .background(.regularMaterial)
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.displayName)
+                    .font(.system(size: 15, weight: .semibold))
+                HStack(spacing: 6) {
+                    Text(model.type)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(Color.secondary.opacity(0.14))
+                        )
+                    if let factor = model.peakFactor {
+                        Text(verbatim: "↑×\(CatalogPriceFormat.plain(factor))")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(peakTint)
+                    }
+                }
+                // 简介：解释这个模型的定位，比逐项列字段更省事。
+                if let description = model.description, !description.isEmpty {
+                    Text(description)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(3)
+                        .padding(.top, 2)
+                }
+            }
+            Spacer()
+            Button(tr("Done", "完成")) { dismiss() }
+                .keyboardShortcut(.defaultAction)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+    }
+
+    // MARK: Sections
+
+    private var pricingSection: some View {
+        section(tr("Pricing (per 1M tokens)", "价格（每百万 token）")) {
+            VStack(spacing: 6) {
+                row(tr("Input", "输入"), price(model.inputPrice))
+                row(tr("Output", "输出"), price(model.outputPrice))
+                row(tr("Cache read", "缓存读取"), price(model.cacheReadPrice))
+                Divider().padding(.vertical, 2)
+                row(
+                    tr("Blended (75:25)", "综合（75:25）"),
+                    price(CatalogSort.blendedUnitPrice(model)),
+                    emphasized: true
+                )
+                row(
+                    tr("Purchasing power", "每 $1 可得"),
+                    model.isFree
+                        ? tr("free", "免费")
+                        // 固定用综合口径：这一行紧跟在 Blended 之后，两者必须是同一把尺子，
+                        // 不能跟着页面上选中的 Input / Output 排序口径漂移。
+                        : CatalogPriceFormat.compactTokens(CatalogSort.blendedValue.value(for: model) ?? 0)
+                            + " tokens",
+                    emphasized: true
+                )
+                if let allowance = model.monthlyAllowance {
+                    row(
+                        tr("\(SettingsStore.shared.opencodeGoTier.displayName) monthly quota",
+                           "\(SettingsStore.shared.opencodeGoTier.displayName) 月额度"),
+                        "$\(CatalogPriceFormat.plain(allowance))"
+                    )
+                }
+            }
+        }
+    }
+
+    private var peakSection: some View {
+        section(tr("Peak hours", "高峰时段")) {
+            VStack(spacing: 6) {
+                row(
+                    tr("Peak multiplier", "高峰倍率"),
+                    model.peakFactor.map { "↑×\(CatalogPriceFormat.plain($0))" } ?? "—",
+                    tint: peakTint
+                )
+                row(
+                    tr("Hours per week", "每周高峰时长"),
+                    String(format: "%.1f h (%.1f%%)",
+                           model.peakHoursShare * 168,
+                           model.peakHoursShare * 100)
+                )
+                row(
+                    tr("Usable at peak", "高峰时段可得"),
+                    String(format: "%.0f%%", 100 / (model.peakFactor ?? 1)),
+                    tint: peakTint
+                )
+                Text(tr(
+                    "Base prices above are off-peak. During peak hours the same budget buys 1/N of the tokens, so the red part of the bar marks what you cannot get.",
+                    "上面的价格是低谷价。高峰时段同样的预算只能买到 1/N 的 token，条形上的红段就是买不到的那部分。"
+                ))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var limitsSection: some View {
+        section(tr("Limits", "限制")) {
+            VStack(spacing: 6) {
+                row(
+                    tr("Context window", "上下文窗口"),
+                    model.contextLimit.map { StatsFormatter.compactToken($0) + " (\($0))" } ?? "—"
+                )
+                row(
+                    tr("Max output", "最大输出"),
+                    model.outputLimit.map { StatsFormatter.compactToken($0) + " (\($0))" } ?? "—"
+                )
+            }
+        }
+    }
+
+    /// 能力 / 模态信息。字段缺失的条目不显示，避免一整列 `—`。
+    private var capabilityRows: [(String, String)] {
+        var rows: [(String, String)] = []
+        if let family = model.family, !family.isEmpty {
+            rows.append((tr("Family", "系列"), family))
+        }
+        if let knowledge = model.knowledge, !knowledge.isEmpty {
+            rows.append((tr("Knowledge cutoff", "知识截止"), knowledge))
+        }
+        if let released = model.releaseDate, !released.isEmpty {
+            rows.append((tr("Released", "发布日期"), released))
+        }
+        if let updated = model.lastUpdated, !updated.isEmpty {
+            rows.append((tr("Last updated", "最后更新"), updated))
+        }
+        return rows
+    }
+
+    private var capabilitySection: some View {
+        section(tr("Model info", "模型信息")) {
+            VStack(spacing: 6) {
+                ForEach(capabilityRows, id: \.0) { pair in
+                    row(pair.0, pair.1)
+                }
+            }
+        }
+    }
+
+    private var identitySection: some View {
+        section(tr("Identity", "标识")) {
+            VStack(spacing: 6) {
+                row(tr("Source", "数据源"), source.label)
+                row(tr("Model ID", "模型 ID"), model.rawID, mono: true)
+                if let canonical = model.canonicalId {
+                    row(tr("Canonical ID", "规范 ID"), canonical, mono: true)
+                }
+                if let featured = model.featured {
+                    row(tr("Featured", "推荐"), featured ? tr("Yes", "是") : tr("No", "否"))
+                }
+                if let openWeights = model.openWeights {
+                    row(tr("Open weights", "开源权重"), openWeights ? tr("Yes", "是") : tr("No", "否"))
+                }
+            }
+        }
+    }
+
+    // MARK: Building blocks
+
+    private func section<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .kerning(0.4)
+                .foregroundStyle(.tertiary)
+            content()
+        }
+    }
+
+    private func row(
+        _ label: String,
+        _ value: String,
+        emphasized: Bool = false,
+        tint: Color? = nil,
+        mono: Bool = false
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: mono ? 11 : 11.5, weight: emphasized ? .semibold : .regular,
+                              design: mono ? .monospaced : .default))
+                .foregroundStyle(tint ?? (emphasized ? Color.primary : Color.primary.opacity(0.85)))
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+                .lineLimit(2)
+                .truncationMode(.middle)
+        }
+    }
+
+    private func price(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return "$\(CatalogPriceFormat.plain(value))"
+    }
+
+    private var peakTint: Color {
+        Color(red: 0.85, green: 0.20, blue: 0.18)
+    }
+}
+
 // MARK: - Decimal helper
 
 private extension Decimal {
     var doubleValue: Double {
         NSDecimalNumber(decimal: self).doubleValue
+    }
+}
+
+// MARK: - 模型与价格（OpenCode Go + models.dev）
+//
+// 页内按数据源切换：
+// - OpenCode Go：`GET https://opencode.ai/inference/go/v1/models`，带档位月额度与高峰倍率，
+//   由 `OpenCodeGoModelsStore` 持有（5 小时刷新 + 手动刷新，失败保留旧数据）
+// - Claude / Codex / Gemini / Command Code：models.dev 目录，随 `PricingCatalogStore`
+//   既有的 24 小时刷新一起更新，不额外发请求
+//
+// 两种数据源在 UI 层归一成 `CatalogRowModel`，排序、条形、详情共用一套逻辑。
+// 本页与本地用量、额度周期都无关，所以不走概览 / 额度共用的画布，而是整页 + 内部滚动。
+
+/// 模型目录的数据源。顺序即页内分段控件顺序，`openCodeGo` 固定为默认。
+/// 值是品牌名，中英文一致，不需要走 `tr`。
+enum ModelCatalogSource: String, CaseIterable, Identifiable, Hashable {
+    case openCodeGo
+    case anthropic
+    case openai
+    case google
+    case commandcode
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .openCodeGo: return "OpenCode Go"
+        case .anthropic: return "Claude"
+        case .openai: return "Codex"
+        case .google: return "Gemini"
+        case .commandcode: return "Command Code"
+        }
+    }
+
+    /// 只有 OpenCode Go 的公开端点按模型返回套餐月额度，其他订阅是百分比窗口，没有这个概念。
+    var supportsTierAllowance: Bool { self == .openCodeGo }
+}
+
+/// 排序口径。全部按「性价比」降序：1 美元能买到的量与价格成反比，所以便宜的在最上、最贵的在最下。
+/// 条形长度与右侧数值始终取同一口径，避免两套刻度。
+enum CatalogSort: String, CaseIterable, Identifiable {
+    /// 综合购买力：按默认 3:1 的输入/输出比例混合后的每美元 token 数（默认选中）。
+    /// 大多数用户只是想瞄一眼「哪个模型更划算」，不想逐个看单价再心算。
+    case blendedValue
+    /// 1 美元能买到的 input token 数。
+    case inputValue
+    /// 1 美元能买到的 output token 数。
+    case outputValue
+    /// 所选档位的月额度（月额度越高，同样的钱在订阅里更耐用）。只有 OpenCode Go 有。
+    case allowance
+
+    var id: String { rawValue }
+
+    @MainActor
+    var label: String {
+        switch self {
+        case .blendedValue: return tr("Blended $/1", "综合 Token/$")
+        case .inputValue: return tr("Input $/1", "输入 Token/$")
+        case .outputValue: return tr("Output $/1", "输出 Token/$")
+        case .allowance: return tr("Monthly", "月额度")
+        }
+    }
+
+    /// 综合口径的默认输入/输出比例。3:1 是代码类对话的常见形态
+    /// （读的上下文远多于写的代码），也是 OpenAI 等定价页举例时用的比例。
+    static let blendedInputShare: Double = 0.75
+    static let blendedOutputShare: Double = 0.25
+
+    /// 排序与条形用的数值。购买力 = 1M / 单价。
+    /// - 综合口径：按 3:1 把输入/输出价加权成一个综合单价，再取倒数
+    /// - 输入输出都为 0 → `+∞`（真·免费，排最上）
+    /// - output 价为 0 但 input 要钱（decision / embedding 常见）→ 退回按 input 价算，
+    ///   否则会把「输出不单独收费」误读成「完全免费」
+    /// - 未标注价格 → nil
+    func value(for row: CatalogRowModel) -> Double? {
+        switch self {
+        case .blendedValue:
+            if row.isFree { return .infinity }
+            guard let blended = Self.blendedUnitPrice(input: row.inputPrice, output: row.outputPrice) else {
+                return nil
+            }
+            return Self.purchasingPower(unitPrice: blended)
+        case .outputValue:
+            if row.isFree { return .infinity }
+            // 只有「输出价明确为 0」才回退按输入价算：比如 decision / embedding 模型
+            // 不单独收输出费。输出价缺失（nil）代表**未标注**，此时算不出输出购买力，
+            // 返回 nil 让该行不参与排名——否则会凭空造出一个「输出每美元能买多少」，
+            // 与同一行显示的 `out —` 自相矛盾。
+            let price: Double?
+            switch Self.sanitized(row.outputPrice) {
+            case .some(0): price = row.inputPrice
+            case .some(let value): price = value
+            case .none: price = nil
+            }
+            return Self.purchasingPower(unitPrice: Self.sanitized(price))
+        case .inputValue:
+            if row.isFree { return .infinity }
+            return Self.purchasingPower(unitPrice: Self.sanitized(row.inputPrice))
+        case .allowance:
+            return row.monthlyAllowance
+        }
+    }
+
+    /// 综合单价 = 输入价 × 75% + 输出价 × 25%。
+    ///
+    /// 缺任一边就返回 nil：未知不能当作 0。允许回退会造出配错的数字 ——
+    /// 输入 $0、输出未标注的模型会算出综合价 0 → 购买力 `+∞` → 排最前并显示
+    /// `free`，而 `row.isFree` 明明是 false。同类边界在 `outputValue` 上修过一次。
+    ///
+    /// 「输出不单独收费」（输出价明确为 0）无需特判：0 会正常参与加权，
+    /// 输入 $2 / 输出 $0 得到 2 × 0.75 = $1.5/M。
+    static func blendedUnitPrice(input: Double?, output: Double?) -> Double? {
+        guard let i = sanitized(input), let o = sanitized(output) else { return nil }
+        return i * blendedInputShare + o * blendedOutputShare
+    }
+
+    static func blendedUnitPrice(_ row: CatalogRowModel) -> Double? {
+        blendedUnitPrice(input: row.inputPrice, output: row.outputPrice)
+    }
+
+    /// 悬停提示用的拆解文案，例如 `Input $4 × 75% + Output $20 × 25% = $8/M`。
+    @MainActor
+    func blendedExplanation(_ row: CatalogRowModel) -> String {
+        let input = Self.sanitized(row.inputPrice)
+        let output = Self.sanitized(row.outputPrice)
+        let blended = Self.blendedUnitPrice(row)
+        let blendedText = blended.map { CatalogPriceFormat.plain($0) } ?? "—"
+        guard let i = input, let o = output else {
+            return tr(
+                "Blended at a \(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) input/output ratio = $\(blendedText) per million tokens.",
+                "按 \(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) 的输入/输出比例混合 = 每百万 token $\(blendedText)。"
+            )
+        }
+        return tr(
+            "\(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) input/output blend: Input $\(CatalogPriceFormat.plain(i)) + Output $\(CatalogPriceFormat.plain(o)) = $\(blendedText) per million tokens.",
+            "按 \(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) 的输入/输出比例：Input $\(CatalogPriceFormat.plain(i)) + Output $\(CatalogPriceFormat.plain(o)) = 每百万 token $\(blendedText)。"
+        )
+    }
+
+    /// 负数、NaN、无穷都当作未标注，避免排序和条长出现脏值。
+    static func sanitized(_ price: Double?) -> Double? {
+        guard let price, price.isFinite, price >= 0 else { return nil }
+        return price
+    }
+
+    /// 1 美元能买到的 token 数。`nil` = 未标注价格；`+∞` = 免费。
+    private static func purchasingPower(unitPrice: Double?) -> Double? {
+        guard let unitPrice, unitPrice.isFinite, unitPrice >= 0 else { return nil }
+        if unitPrice == 0 { return .infinity }
+        return 1_000_000 / unitPrice
+    }
+}
+
+/// UI 层统一的行模型：OpenCode Go 与 models.dev 两种数据源都归一到这里。
+/// 排序、条形比例、详情面板只认这个结构，不再区分数据源。
+struct CatalogRowModel: Identifiable {
+    /// 列表身份，带数据源前缀，避免两个 provider 的同名模型撞 id。
+    let id: String
+    /// 服务端返回的原始模型 id（不含前缀），详情面板展示用。
+    let rawID: String
+    let displayName: String
+    /// `chat` / `decision` / `embedding` / `image` / `speech` / `realtime` / `other`。
+    /// 只有 `chat` 参与购买力排名。
+    let type: String
+    let canonicalId: String?
+    let inputPrice: Double?
+    let outputPrice: Double?
+    let cacheReadPrice: Double?
+    /// 高峰时段加价倍率（低谷价为基准）。没有时段倍率的模型为 nil。
+    let peakFactor: Double?
+    /// 高峰时段的周占比（0...1），只用于详情面板。
+    let peakHoursShare: Double
+    let contextLimit: Int?
+    let outputLimit: Int?
+    let family: String?
+    let knowledge: String?
+    let releaseDate: String?
+    let lastUpdated: String?
+    let description: String?
+    let openWeights: Bool?
+    let featured: Bool?
+    /// 当前所选档位的月额度。非 Go 数据源或该模型无额度时为 nil。
+    let monthlyAllowance: Double?
+
+    var isFree: Bool { inputPrice == 0 && outputPrice == 0 }
+    var isRankedLLM: Bool { type == "chat" }
+    var hasPeakMultiplier: Bool { (peakFactor ?? 1) > 1 }
+}
+
+extension CatalogRowModel {
+    init(go model: OpenCodeGoModel, tier: OpenCodeGoTier) {
+        self.init(
+            id: "go:\(model.id)",
+            rawID: model.id,
+            displayName: model.displayName,
+            type: model.type ?? "other",
+            canonicalId: model.canonicalId,
+            inputPrice: model.effectiveInputPrice,
+            outputPrice: model.effectiveOutputPrice,
+            cacheReadPrice: model.cacheReadPrice,
+            peakFactor: model.peakFactor,
+            peakHoursShare: model.peakHoursShare,
+            contextLimit: model.limit?.context,
+            outputLimit: model.limit?.output,
+            family: model.family,
+            knowledge: model.knowledge,
+            releaseDate: model.releaseDate,
+            lastUpdated: model.lastUpdated,
+            description: model.description,
+            openWeights: model.openWeights,
+            featured: model.go?.featured,
+            monthlyAllowance: tier.monthlyAllowance(model)
+        )
+    }
+
+    init(dev model: CatalogModel) {
+        self.init(
+            id: "dev:\(model.id)",
+            rawID: model.id,
+            displayName: model.name,
+            type: model.type,
+            canonicalId: nil,
+            inputPrice: model.inputPrice,
+            outputPrice: model.outputPrice,
+            cacheReadPrice: model.cacheReadPrice,
+            peakFactor: nil,
+            peakHoursShare: 0,
+            contextLimit: model.contextLimit,
+            outputLimit: model.outputLimit,
+            family: model.family,
+            knowledge: model.knowledge,
+            releaseDate: model.releaseDate,
+            lastUpdated: model.lastUpdated,
+            description: model.description,
+            openWeights: model.openWeights,
+            featured: nil,
+            monthlyAllowance: nil
+        )
+    }
+}
+
+/// 模型页专用的排序分段控件。
+///
+/// 与公共 `SegmentedBar` 外观一致，但每个段支持独立的悬停说明 ——
+/// 「综合 Token/$」是加权口径，不解释一下会让人误以为是个明确单价。
+private struct CatalogSortBar: View {
+    @Binding var selection: CatalogSort
+    /// 当前数据源真正支持的排序口径。没有月额度的 provider 不显示 `Monthly`。
+    let cases: [CatalogSort]
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(cases) { item in
+                segment(item)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+        )
+    }
+
+    private func segment(_ item: CatalogSort) -> some View {
+        let isActive = item == selection
+        return Button {
+            selection = item
+        } label: {
+            Text(item.label)
+                .font(.system(size: 11.5))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .foregroundStyle(isActive ? Color.white : Color.primary)
+                .padding(.horizontal, 10)
+                .frame(height: 20)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isActive ? Color.accentColor : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .pointingHandCursor()
+        .help(helpText(for: item))
+        .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
+        .overlay(alignment: .leading) {
+            if item != cases.first, !isActive {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 1, height: 12)
+            }
+        }
+    }
+
+    private func helpText(for item: CatalogSort) -> String {
+        switch item {
+        case .blendedValue:
+            return tr(
+                "Weighted \(Int(CatalogSort.blendedInputShare * 100)):\(Int(CatalogSort.blendedOutputShare * 100)) input/output blend, so one number answers \"which model goes furthest per dollar\". Hover a row to see its exact split.",
+                "按 \(Int(CatalogSort.blendedInputShare * 100)):\(Int(CatalogSort.blendedOutputShare * 100)) 的输入/输出比例加权，用一个数字回答「哪个模型每美元用得最多」。悬停某一行可看该模型的具体拆解。"
+            )
+        case .inputValue:
+            return tr(
+                "Tokens of input you get per $1 at list price.",
+                "按标价计算，$1 能买到的输入 token 数。"
+            )
+        case .outputValue:
+            return tr(
+                "Tokens of output you get per $1 at list price.",
+                "按标价计算，$1 能买到的输出 token 数。"
+            )
+        case .allowance:
+            return tr(
+                "Monthly allowance for the selected plan tier.",
+                "所选套餐档位下的月额度。"
+            )
+        }
+    }
+}
+
+/// 顶栏右侧的「N 个模型 · X 前更新」与刷新按钮。
+private struct ModelsTopBarDetail: View {
+    let source: ModelCatalogSource
+
+    private let goStore = OpenCodeGoModelsStore.shared
+    private let devStore = ModelsCatalogStore.shared
+
+    private var modelCount: Int {
+        switch source {
+        case .openCodeGo: return goStore.models.count
+        default: return devStore.catalogs[source.rawValue]?.models.count ?? 0
+        }
+    }
+
+    private var fetchedAt: Date? {
+        switch source {
+        case .openCodeGo: return goStore.fetchedAt
+        default: return devStore.fetchedAt
+        }
+    }
+
+    private var isRefreshing: Bool {
+        switch source {
+        case .openCodeGo: return goStore.isRefreshing
+        default: return devStore.isRefreshing
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let fetchedAt {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    Text(verbatim: tr(
+                        "\(source.label) · \(modelCount) models · \(CatalogRelativeTime.age(from: fetchedAt, now: context.date)) ago",
+                        "\(source.label) · \(modelCount) 个模型 · \(CatalogRelativeTime.age(from: fetchedAt, now: context.date)) 前更新"
+                    ))
+                    .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(tr("Waiting for data", "等待数据"))
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                Task {
+                    switch source {
+                    case .openCodeGo: await goStore.refresh()
+                    default: await devStore.refresh()
+                    }
+                }
+            } label: {
+                if isRefreshing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(isRefreshing)
+            .help(tr("Refresh now", "立即刷新"))
+        }
+    }
+}
+
+/// 「X 前更新」的相对时间文案，顶栏与空态共用。
+private enum CatalogRelativeTime {
+    @MainActor
+    static func age(from date: Date, now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return tr("\(seconds)s", "\(seconds) 秒") }
+        let minutes = seconds / 60
+        if minutes < 60 { return tr("\(minutes)m", "\(minutes) 分钟") }
+        let hours = minutes / 60
+        if hours < 24 { return tr("\(hours)h", "\(hours) 小时") }
+        return tr("\(hours / 24)d", "\(hours / 24) 天")
+    }
+}
+
+/// 模型页页面容器：数据源切换 + 首次进入按需拉取 + 可见期间定时续刷。
+private struct ModelsView: View {
+    @Binding var source: ModelCatalogSource
+    @Binding var sort: CatalogSort
+
+    private let goStore = OpenCodeGoModelsStore.shared
+    private let devStore = ModelsCatalogStore.shared
+
+    /// 档位是用户偏好，直接读写设置（跨启动保留），不再本地存一份 @State 去同步。
+    private var tier: Binding<OpenCodeGoTier> {
+        Binding(
+            get: { SettingsStore.shared.opencodeGoTier },
+            set: { SettingsStore.shared.opencodeGoTier = $0 }
+        )
+    }
+
+    var body: some View {
+        ModelsPricingPanel(
+            source: $source,
+            sort: $sort,
+            tier: tier,
+            goStore: goStore,
+            devStore: devStore
+        )
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
+        // 切换数据源时重建 task：立刻按新数据源的缓存状态判断是否需要联网。
+        .task(id: source) {
+            await refreshCurrentSource()
+            // 页面可见期间每小时检查一次；两边都有自己的到期判断
+            // （Go 5 小时 / models.dev 24 小时），没到期就是空操作。
+            while !Task.isCancelled {
+                let waited = (try? await Task.sleep(for: .seconds(3600))) != nil
+                guard waited else { break }
+                await refreshCurrentSource()
+            }
+        }
+    }
+
+    private func refreshCurrentSource() async {
+        switch source {
+        case .openCodeGo: await goStore.refreshIfNeeded()
+        default: await devStore.refreshIfNeeded()
+        }
+    }
+}
+
+/// 面板主体：标题 + 数据源 / 排序 / 档位控件 + 模型行列表。
+/// 列表分两段：chat 类 LLM（参与购买力排名与条形对比）、其他模型（decision / embedding /
+/// image 等，不参与排名，只列参数）。
+private struct ModelsPricingPanel: View {
+    @Binding var source: ModelCatalogSource
+    @Binding var sort: CatalogSort
+    @Binding var tier: OpenCodeGoTier
+    let goStore: OpenCodeGoModelsStore
+    let devStore: ModelsCatalogStore
+
+    /// 详情面板的当前模型。用 item 形式，nil 即关闭。
+    @State private var detailModel: CatalogRowModel?
+
+    /// 当前数据源的全部行。Go 的月额度随档位重建，所以把 tier 也带进来。
+    private var allRows: [CatalogRowModel] {
+        switch source {
+        case .openCodeGo:
+            return goStore.models.map { CatalogRowModel(go: $0, tier: tier) }
+        default:
+            guard let catalog = devStore.catalogs[source.rawValue] else { return [] }
+            return catalog.models.map(CatalogRowModel.init(dev:))
+        }
+    }
+
+    /// 参与排名的 LLM。只包含有可比性价比的 chat 模型。
+    private var chatRows: [CatalogRowModel] {
+        CatalogRanking.rows(models: allRows.filter(\.isRankedLLM), sort: sort)
+    }
+
+    /// 不参与排名的模型，按名称稳定排序。
+    private var otherRows: [CatalogRowModel] {
+        allRows
+            .filter { !$0.isRankedLLM }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    /// 当前数据源实际支持的排序口径。月额度只有 OpenCode Go 有。
+    private var sortCases: [CatalogSort] {
+        source.supportsTierAllowance
+            ? CatalogSort.allCases
+            : CatalogSort.allCases.filter { $0 != .allowance }
+    }
+
+    /// chat 模型在当前口径下的取值区间，供行内做 Min-Max 线性归一化。
+    /// 只统计画条的模型（排除免费 / 无价 / 非有限值），否则 min 会被 0 拉偏。
+    private var scaleBounds: (min: Double, max: Double)? {
+        let values = chatRows.compactMap { sort.value(for: $0) }
+            .filter { $0.isFinite && $0 > 0 }
+        guard let minValue = values.min(), let maxValue = values.max() else { return nil }
+        return (minValue, maxValue)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            Divider()
+            content
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .ccPanel(cornerRadius: 12)
+        .sheet(item: $detailModel) { model in
+            CatalogDetailSheet(model: model, source: source)
+        }
+        // 月额度只属于 Go。除了切 provider 时归一化，**首次进入页面**也要归一化：
+        // 面板每次进入都是新建视图，此时 `.onChange` 不会触发；若会话里留着
+        // `.allowance`，models.dev 的所有行月额度都是 nil，会出现没有选中项、
+        // 没有条形、数值列全是 `—` 的空壳页面。
+        .onAppear { normalizeSort(for: source) }
+        .onChange(of: source) { _, newSource in normalizeSort(for: newSource) }
+    }
+
+    /// 当前数据源不支持的排序口径落回默认值。
+    /// 推迟一拍：`onAppear` 期间改 `@Binding` 会在视图更新中写状态，
+    /// SwiftUI 会报 "Modifying state during view update"。
+    private func normalizeSort(for source: ModelCatalogSource) {
+        guard !source.supportsTierAllowance, sort == .allowance else { return }
+        DispatchQueue.main.async { sort = .blendedValue }
+    }
+
+    private var header: some View {
+        // 两行布局：标题 / 档位 + 排序。数据源由侧栏 Pricing 组切换，
+        // 窄窗口下也不会把控件挤出边界。
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(tr("Models & pricing", "模型与价格"))
+                    .font(.system(size: 12.5, weight: .semibold))
+
+                Text(source.label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.secondary.opacity(0.14))
+                    )
+
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 10) {
+                CatalogSortBar(selection: $sort, cases: sortCases)
+                if source.supportsTierAllowance {
+                    SegmentedBar(
+                        items: OpenCodeGoTier.allCases,
+                        label: { $0.displayName },
+                        selection: $tier
+                    )
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var subtitle: String {
+        if source.supportsTierAllowance {
+            return tr(
+                "Longer bar = more tokens per $1. Peak multipliers included.",
+                "条越长，$1 能买到的 token 越多；已计入高峰倍率。"
+            )
+        }
+        return tr(
+            "Longer bar = more tokens per $1. Prices from models.dev, refreshed daily.",
+            "条越长，$1 能买到的 token 越多。价格来自 models.dev，每天刷新。"
+        )
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if chatRows.isEmpty && otherRows.isEmpty {
+            emptyState
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    // LLM 区：独立的卡片。
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(chatRows.enumerated()), id: \.element.id) { index, model in
+                            if index > 0 {
+                                Divider().opacity(0.5)
+                            }
+                            CatalogModelRow(
+                                model: model,
+                                sort: sort,
+                                scaleMin: scaleBounds?.min,
+                                scaleMax: scaleBounds?.max,
+                                showsAllowance: source.supportsTierAllowance,
+                                onShowDetail: { detailModel = $0 }
+                            )
+                        }
+                    }
+
+                    // 其他模型区：与 LLM 区分开一张卡片，中间留出明显间隔。
+                    if !otherRows.isEmpty {
+                        otherSectionHeader
+                            .padding(.top, 22)
+
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(otherRows.enumerated()), id: \.element.id) { index, model in
+                                if index > 0 {
+                                    Divider().opacity(0.5)
+                                }
+                                CatalogModelRow(
+                                    model: model,
+                                    sort: sort,
+                                    scaleMin: nil,
+                                    scaleMax: nil,
+                                    showsAllowance: source.supportsTierAllowance,
+                                    onShowDetail: { detailModel = $0 }
+                                )
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 10)
+                        .ccPanel(cornerRadius: 8)
+                    }
+                }
+                // 右侧留出滚动条宽度：否则悬浮滚动条会压在价格列上。
+                .padding(.trailing, 10)
+            }
+            // 内层滚动，不与页面级 ScrollView 嵌套：本页是整页布局，不套画布滚动。
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .scrollIndicators(.visible)
+        }
+    }
+
+    /// 不参与排名的模型分区标题。交代为什么它们在下面、为什么没有条形。
+    private var otherSectionHeader: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(tr("Other models", "其他模型"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(tr(
+                "Decision, embedding, image and speech models. Different usage shape, so they are not ranked by purchasing power.",
+                "决策、嵌入、图像与语音模型。用量形态不同，不参与购买力排名。"
+            ))
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+        }
+        .padding(.bottom, 6)
+    }
+
+    private var isRefreshing: Bool {
+        switch source {
+        case .openCodeGo: return goStore.isRefreshing
+        default: return devStore.isRefreshing
+        }
+    }
+
+    private var errorText: String? {
+        switch source {
+        case .openCodeGo: return goStore.lastError
+        default: return devStore.lastError
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "chart.bar.doc.horizontal")
+                .font(.system(size: 24))
+                .foregroundStyle(.tertiary)
+            if isRefreshing {
+                Text(tr("Loading model catalog…", "正在加载模型目录…"))
+                    .font(.system(size: 12, weight: .medium))
+            } else if let error = errorText {
+                Text(tr("Could not load model catalog", "无法加载模型目录"))
+                    .font(.system(size: 12, weight: .medium))
+                Text(PrivacyDisplay.error(error))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                Button(tr("Retry", "重试")) {
+                    Task {
+                        switch source {
+                        case .openCodeGo: await goStore.refresh()
+                        default: await devStore.refresh()
+                        }
+                    }
+                }
+                .controlSize(.small)
+            } else {
+                Text(tr("No model data yet", "暂无模型数据"))
+                    .font(.system(size: 12, weight: .medium))
+                Text(tr(
+                    "Prices refresh automatically. Pull again in a moment if this stays empty.",
+                    "价格会自动刷新；如果一直是空的，稍后手动刷新一次。"
+                ))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 单个模型：两行布局 —— 第一行名称 / 类型 / 倍率角标 / 购买力条 / 购买力数值，
+/// 第二行输入价、输出价、缓存读取价与所选档位月额度。
+private struct CatalogModelRow: View {
+    let model: CatalogRowModel
+    let sort: CatalogSort
+    /// 本次渲染的取值区间下界 / 上界，用于 Min-Max 归一化。不画条的行传 nil。
+    let scaleMin: Double?
+    let scaleMax: Double?
+    /// 是否展示月额度列（只有 OpenCode Go 有）。
+    let showsAllowance: Bool
+
+    /// 点击行 / ⓘ 时回调，由面板层统一呈现详情 sheet。
+    let onShowDetail: (CatalogRowModel) -> Void
+
+    private var value: Double? { sort.value(for: model) }
+
+    /// 是否画购买力条。只有参与排名的 LLM 才画；decision / embedding
+    /// 用途不同、免费模型价格恒为 0，画条都没有可比意义，改为显示参数。
+    private var drawsBar: Bool {
+        model.isRankedLLM && !model.isFree
+    }
+
+    /// 条形比例：动态 Min-Max 线性归一化。
+    ///
+    /// 每次渲染前取当前这批 chat 模型在该口径下的最小 / 最大值，把
+    /// `[min, max]` 线性映射到 `[0.05, 0.95]`：
+    ///
+    ///     y = (x - min) / (max - min) × 0.90 + 0.05
+    ///
+    /// 这样既保证最短的条有 5% 可见、最长的条 95% 不顶到边缘，
+    /// 又**完整保留原始数值之间的比例关系**——如果 A 比 B 贵一倍，
+    /// 映射后它们的长度差依然按同一比例体现。
+    ///
+    /// 不用排名映射：排名会把「差 0.1 块钱」和「差 50 块钱」画成同样的长度差，
+    /// 属于扭曲数据分布。
+    ///
+    /// 边界：全部模型数值相同（max == min）时统一返回中间值 0.5，
+    /// 避免除零，也不谎称有差异。
+    private var ratio: Double {
+        guard drawsBar, let value, value.isFinite, value > 0 else { return 0 }
+        guard let minValue = scaleMin, let maxValue = scaleMax, maxValue > minValue else {
+            return 0.5
+        }
+        let normalized = (value - minValue) / (maxValue - minValue)
+        return min(0.95, max(0.05, normalized * 0.90 + 0.05))
+    }
+
+    /// 高峰段在条形图上的占比。
+    ///
+    /// 直接按倍率算，不做时间加权：倍率 ×N 表示高峰时段同样的钱只能买到
+    /// `1/N` 的量，所以「买不到的那部分」正好是 `1 - 1/N`。
+    /// ×2 → 红色占一半；×3 → 红色占 2/3；×5 → 红色占 4/5。
+    /// 将来服务端换成任何倍率都自动成立，无需改代码。
+    private var peakSegmentShare: Double {
+        guard let factor = model.peakFactor, factor.isFinite, factor > 1 else { return 0 }
+        return min(0.95, max(0, 1 - 1 / factor))
+    }
+
+    /// 高峰相关的红色标记：用于模型名、`↑×N` 角标和详情面板。
+    /// 与条形的红段同色，表示「涨价 / 买不到」。
+    private var peakTint: Color {
+        Color(red: 0.86, green: 0.18, blue: 0.16)
+    }
+
+    /// 右端数值列。画条的行显示购买力（`free` / `out free` / `5M`）；
+    /// 不画条的行（decision / embedding / 免费）没有可比的购买力，显示 `—`。
+    private var leadValue: String {
+        guard drawsBar, let value else { return "—" }
+        if !value.isFinite { return tr("free", "免费") }
+        if sort == .outputValue, model.outputPrice == 0, model.inputPrice.map({ $0 > 0 }) == true {
+            return tr("out free", "输出免费")
+        }
+        return CatalogPriceFormat.compactTokens(value)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 10) {
+                // 名称组固定宽度：名字 + 类型徽标 + ×N 角标全在这里面，
+                // 这样条形图的起点在每一行都对齐（不随名字长度或倍率角标漂移）。
+                HStack(spacing: 5) {
+                    Text(model.displayName)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(drawsBar ? 1 : 2)
+                        .truncationMode(.tail)
+                        // 有高峰倍率的模型用红色标出，扫视时一眼能认出「这行价格会浮动」。
+                        .foregroundStyle(model.hasPeakMultiplier ? peakTint : Color.primary)
+
+                    Text(model.type)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(Color.secondary.opacity(0.14))
+                        )
+
+                    if let factor = model.peakFactor {
+                        // `↑×N` 表示「高峰时段加价」，是涨价不是优惠，用红色。
+                        // 上箭头 + 红色避免被误读成折扣。
+                        Text(verbatim: "↑×\(CatalogPriceFormat.plain(factor))")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(peakTint)
+                            .help(tr(
+                                "Peak hours cost \(CatalogPriceFormat.plain(factor))× the base price shown here.",
+                                "高峰时段按此处基准价的 \(CatalogPriceFormat.plain(factor)) 倍计价。"
+                            ))
+                    }
+                }
+                // 画条的行固定名称列宽，保证条形起点逐行对齐；
+                // 不画条的行（其他模型区）放宽约束，让长名字能完整显示。
+                .frame(width: drawsBar ? 210 : nil, alignment: .leading)
+
+                // 只有 chat 类 LLM 才画购买力条；decision / embedding 与免费模型
+                // 没有可比的价格刻度，条形位置改放模型参数。两者共用同一列宽，
+                // 行与行仍然对齐。
+                if drawsBar {
+                    PeakAwareBar(
+                        value: ratio,
+                        peakShare: peakSegmentShare,
+                        height: 6
+                    )
+                    .frame(maxWidth: .infinity)
+                } else {
+                    modelSpecs
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Text(leadValue)
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                    .frame(width: 74, alignment: .trailing)
+            }
+
+            // 第二行：价格明细 + 右端上下文。
+            // 不画条的行已经在上面用标签完整展示了参数，这里只保留价格，
+            // 避免 ctx 在同一行重复出现两次。
+            HStack(spacing: 14) {
+                detail(label: tr("in", "输入"), value: model.inputPrice)
+                detail(label: tr("out", "输出"), value: model.outputPrice)
+                detail(label: tr("cache", "缓存"), value: model.cacheReadPrice)
+                // 档位已在面板顶部选择，行内只写「quota」，不重复档位名。
+                // 没有该档位额度的模型不占一列，避免整行都是「额度 —」。
+                if showsAllowance, let allowance = model.monthlyAllowance {
+                    detail(label: tr("quota", "额度"), value: allowance)
+                }
+
+                Spacer(minLength: 12)
+
+                // 明确的详情入口：只靠点击整行太隐蔽，这里给一个图标按钮。
+                Button {
+                    onShowDetail(model)
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help(tr("Show all details", "查看完整信息"))
+
+                if drawsBar, let context = model.contextLimit {
+                    Text(verbatim: "ctx \(StatsFormatter.compactToken(context))")
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            .lineLimit(1)
+        }
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        // 整行可点，方便鼠标随手点；`ⓘ` 按钮给明确入口。
+        // sheet 由面板层统一持有 —— 挂在 LazyVStack 子行上会被滚动复用弄丢。
+        .onTapGesture { onShowDetail(model) }
+        .help(tooltip)
+    }
+
+    /// 不画条的行（decision / embedding / 免费模型）在条形位置展示的参数。
+    /// 它们没有有意义的价格刻度，但仍要占住同一列，让所有行的名称组、数值列保持对齐。
+    private var modelSpecs: some View {
+        HStack(spacing: 14) {
+            if let context = model.contextLimit {
+                spec(icon: "arrow.left.and.right", label: tr("ctx", "上下文"), value: StatsFormatter.compactToken(context))
+            }
+            if let output = model.outputLimit {
+                spec(icon: "arrow.up.right", label: tr("out", "最大输出"), value: StatsFormatter.compactToken(output))
+            }
+            if let factor = model.peakFactor {
+                spec(
+                    icon: "clock.badge.exclamationmark",
+                    label: tr("peak", "高峰"),
+                    value: "↑×\(CatalogPriceFormat.plain(factor))",
+                    tint: peakTint
+                )
+            }
+            if model.contextLimit == nil, model.outputLimit == nil {
+                Text(tr("no specs", "无参数"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 0)
+        }
+        // 不限制行数：参数区要给全信息，宁可占两行也不截断。
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 带标签的参数项：图标 + 文字标签 + 数值。标签让「1.05M」不至于脱离语义。
+    /// `tint` 只在需要警示时传入（比如高峰加价用红色），其余保持中性灰。
+    private func spec(icon: String, label: String, value: String, tint: Color? = nil) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 9))
+                .foregroundStyle(tint ?? Color.secondary)
+            Text(label)
+                .foregroundStyle(tint ?? Color.secondary)
+            Text(value)
+                .monospacedDigit()
+                .foregroundStyle(tint ?? Color.primary.opacity(0.75))
+        }
+        .font(.system(size: 10.5))
+        .lineLimit(1)
+        .fixedSize()
+    }
+
+    /// 第二行的「标签 + 值」。值区按内容取宽，不做 fixedSize：
+    /// 行整体允许压缩，避免总宽超出时被拆到下一行。
+    private func detail(label: String, value: Double?) -> some View {
+        HStack(spacing: 3) {
+            Text(label)
+                .foregroundStyle(.tertiary)
+            Text(CatalogPriceFormat.value(value, isCurrency: true))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .font(.system(size: 10.5))
+    }
+
+    private var tooltip: String {
+        var parts: [String] = []
+        if let canonical = model.canonicalId { parts.append(canonical) }
+        if let context = model.contextLimit { parts.append(tr("context \(context)", "上下文 \(context)")) }
+        if let output = model.outputLimit { parts.append(tr("max output \(output)", "最大输出 \(output)")) }
+        if let factor = model.peakFactor, factor != 1 {
+            parts.append(tr("peak multiplier ×\(CatalogPriceFormat.plain(factor))", "高峰倍率 ×\(CatalogPriceFormat.plain(factor))"))
+        }
+        // 综合口径是加权结果，悬停时把算式摊开，避免用户把它当成一个真实单价。
+        if sort == .blendedValue, drawsBar {
+            parts.append(sort.blendedExplanation(model))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// 排序与格式化。拆成纯逻辑便于单测：排序稳定、缺失值一律排在最后。
+enum CatalogRanking {
+    /// 全部口径统一按数值降序。购买力降序即「便宜的在最上、最贵的在最下」；
+    /// 免费模型的购买力是 `+∞`，自然排到最前。缺失值（无价格 / 无额度）排最后。
+    static func rows(models: [CatalogRowModel], sort: CatalogSort) -> [CatalogRowModel] {
+        models.sorted { lhs, rhs in
+            let left = sort.value(for: lhs)
+            let right = sort.value(for: rhs)
+            switch (left, right) {
+            case let (l?, r?):
+                if l != r { return l > r }
+            case (nil, _?):
+                return false
+            case (_?, nil):
+                return true
+            case (nil, nil):
+                break
+            }
+            // 同值按名称，保证每次渲染顺序稳定。
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+}
+
+/// 价格文案：小额保留 4 位（0.0028），常规去尾零（15 / 4.4 / 0.15），缺失显示 `—`。
+enum CatalogPriceFormat {
+    static func value(_ value: Double?, isCurrency: Bool) -> String {
+        guard let value, value.isFinite else { return "—" }
+        let text = plain(value)
+        return isCurrency ? "$\(text)" : text
+    }
+
+    /// 大数用 k / M 表示，与统计页 token 文案一致；小于 1k 保留整数。
+    static func compactTokens(_ value: Double) -> String {
+        if value >= 1_000_000 { return trimmed(value / 1_000_000) + "M" }
+        if value >= 1_000 { return trimmed(value / 1_000) + "k" }
+        if value >= 10 { return String(Int(value.rounded())) }
+        return trimmed(value)
+    }
+
+    private static func trimmed(_ value: Double) -> String {
+        var text = String(format: "%.1f", value)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text
+    }
+
+    static func plain(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
+        if value == 0 { return "0" }
+        if abs(value) < 0.01 { return String(format: "%.4f", value) }
+        var text = String(format: "%.2f", value)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text
     }
 }

@@ -488,6 +488,31 @@ final class OpenCodeGoQuotaTests: XCTestCase {
                        "有输出报价时用自己的价格")
     }
 
+    /// 综合口径同样不能在价格不完整时凭空造数：缺一边就是未知，不是免费。
+    /// 输入 $0 / 输出未标注的模型曾算出综合价 0 → 购买力 `+∞` → 排最前并显示
+    /// `free`，而 `isFree` 明明是 false。
+    func testBlendedPriceRequiresBothQuotes() throws {
+        XCTAssertNil(CatalogSort.blendedUnitPrice(input: 0, output: nil),
+                     "输出未标注时不能假设免费")
+        XCTAssertNil(CatalogSort.blendedUnitPrice(input: nil, output: 4),
+                     "输入未标注时不能假设免费")
+        XCTAssertNil(CatalogSort.blendedUnitPrice(input: nil, output: nil))
+
+        // 不完整的价格对购买力为 nil：不排名，也不显示 free。
+        let halfQuoted = Self.catalogRow(input: 0, output: nil)
+        XCTAssertFalse(halfQuoted.isFree)
+        XCTAssertNil(CatalogSort.blendedValue.value(for: halfQuoted),
+                     "缺报价的行不应得到 +∞ 购买力")
+
+        // 明确为 0 的那一边正常参与加权，不需要特判。
+        XCTAssertEqual(
+            try XCTUnwrap(CatalogSort.blendedUnitPrice(input: 2, output: 0)), 1.5, accuracy: 0.0001)
+        XCTAssertEqual(
+            try XCTUnwrap(CatalogSort.blendedUnitPrice(input: 0, output: 4)), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(
+            try XCTUnwrap(CatalogSort.blendedUnitPrice(input: 2, output: 10)), 4.0, accuracy: 0.0001)
+    }
+
     // MARK: - models.dev 展示目录
 
     /// 目录与计价共用同一次解码：`api.json` 里只切出白名单 provider，

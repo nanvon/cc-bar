@@ -637,12 +637,15 @@ final class OpenCodeGoModelsStore {
                 OpenCodeGoModelsCache.save(models: models, fetchedAt: fetchedAt)
             }
         case .failure(let error):
-            lastError = error.description
+            // UI 存 `userMessage`（短、可读、带下一步），技术串只进日志。
+            // 规则见 `QuotaModels.swift` 的「用户可见文案」：`description` 是诊断串，
+            // 直接展示会变成 `network: proxyUnavailable` 或原始响应体。
+            lastError = error.userMessage
             if error.isRateLimited {
                 backoffUntil = Date().addingTimeInterval(Self.rateLimitBackoff)
                 AppLog.warn(.pricing, "go models rate limited, backing off")
             } else {
-                AppLog.warn(.pricing, "go models refresh failed: \(error.description)")
+                AppLog.warn(.pricing, "go models refresh failed: \(Redact.message(error.description))")
             }
         }
     }
