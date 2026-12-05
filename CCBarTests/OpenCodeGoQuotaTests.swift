@@ -568,8 +568,7 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         // 月额度只属于 OpenCode Go：非 Go 数据源不提供该排序口径。
         XCTAssertFalse(ModelCatalogSource.anthropic.supportsTierAllowance)
         XCTAssertTrue(ModelCatalogSource.openCodeGo.supportsTierAllowance)
-        XCTAssertNil(ModelCatalogSource.openCodeGo.modelsDevProviderID)
-        XCTAssertEqual(ModelCatalogSource.commandcode.modelsDevProviderID, "commandcode")
+        XCTAssertEqual(ModelCatalogSource.commandcode.rawValue, "commandcode")
     }
 
     // MARK: - Helpers

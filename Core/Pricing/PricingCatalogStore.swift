@@ -473,7 +473,7 @@ final class ModelsCatalogStore {
         reloadFromSnapshot()
     }
 
-    /// 手动 / 定时刷新。并发调用复用同一个任务。
+    /// 手动刷新。并发调用复用同一个任务。
     /// `refreshTask` 由任务自身在结束时清空，避免第二次调用拿到已完成的任务就提前返回。
     func refresh() async {
         if let refreshTask {
@@ -481,23 +481,19 @@ final class ModelsCatalogStore {
             return
         }
         let task = Task { [weak self] in
-            await self?.performRefresh(force: true)
+            await self?.performRefresh()
             self?.refreshTask = nil
         }
         refreshTask = task
         await task.value
     }
 
-    /// 手动刷新：强制重拉 models.dev 目录（忽略 ETag，确保拿到完整内容）。
-    private func performRefresh(force: Bool) async {
-        if force { isRefreshing = true }
-        defer { if force { isRefreshing = false } }
+    /// 强制重拉 models.dev 目录，然后重读快照。
+    private func performRefresh() async {
+        isRefreshing = true
+        defer { isRefreshing = false }
 
-        if force {
-            _ = await PricingCatalogStore.shared.forceRefreshModelsDevCatalog()
-        } else {
-            await PricingCatalogStore.shared.refreshIfNeededAndWait()
-        }
+        _ = await PricingCatalogStore.shared.forceRefreshModelsDevCatalog()
         reloadFromSnapshot()
     }
 

@@ -4242,11 +4242,6 @@ enum ModelCatalogSource: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// models.dev 的 provider key；OpenCode Go 走独立端点，没有 key。
-    var modelsDevProviderID: String? {
-        self == .openCodeGo ? nil : rawValue
-    }
-
     /// 只有 OpenCode Go 的公开端点按模型返回套餐月额度，其他订阅是百分比窗口，没有这个概念。
     var supportsTierAllowance: Bool { self == .openCodeGo }
 }
