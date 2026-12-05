@@ -335,6 +335,32 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         XCTAssertEqual(sorted.last?.id, "deepseek-v4.1-flash")
     }
 
+    func testBlendedPurchasingPowerUsesWeightedPrice() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        let deepseek = try XCTUnwrap(models.first { $0.id == "deepseek-v4.1-flash" })
+
+        // 有效价 in 0.3 / out 1.2（×2 后），按 75:25 加权 = 0.225 + 0.3 = 0.525。
+        let blended = try XCTUnwrap(GoModelSort.blendedUnitPrice(deepseek))
+        XCTAssertEqual(blended, 0.525, accuracy: 0.0001)
+
+        let power = try XCTUnwrap(GoModelSort.blendedValue.value(for: deepseek, tier: .go))
+        XCTAssertEqual(power, 1_000_000 / 0.525, accuracy: 1)
+    }
+
+    func testBlendedIsDefaultFirstCase() {
+        XCTAssertEqual(GoModelSort.allCases.first, .blendedValue)
+    }
+
+    func testSpecialModelsAreNotRanked() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+
+        // 只有 chat 参与排名。
+        XCTAssertTrue(try XCTUnwrap(models.first { $0.id == "deepseek-v4.1-flash" }).isRankedLLM)
+        XCTAssertFalse(try XCTUnwrap(models.first { $0.id == "jev-1.14" }).isRankedLLM)
+    }
+
     func testPurchasingPowerFallsBackToInputWhenOutputIsZero() throws {
         let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
         let models = try XCTUnwrap(try? result.get())

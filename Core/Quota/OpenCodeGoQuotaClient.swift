@@ -241,6 +241,13 @@ nonisolated struct OpenCodeGoModel: Codable, Identifiable, Sendable, Equatable {
         inputPrice == 0 && outputPrice == 0
     }
 
+    /// 是否参与「购买力」排名的 LLM。
+    /// 只有 chat 类才按对话量消耗 token，decision / embedding 的用法完全不同，
+    /// 混在一起排名会误导；它们单独成区、只列参数。
+    var isRankedLLM: Bool {
+        type == "chat"
+    }
+
     /// 计入高峰倍率后的有效单价：非高峰价 × 最大倍率。
     /// 用于「购买力」排序与条形长度，让 `×2` 的模型按实际可能付的钱参与比较。
     var effectiveInputPrice: Double? {
