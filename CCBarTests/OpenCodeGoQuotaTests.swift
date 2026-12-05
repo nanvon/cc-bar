@@ -389,15 +389,17 @@ final class OpenCodeGoQuotaTests: XCTestCase {
 
     // MARK: - 购买力（含高峰倍率）
 
-    func testEffectivePricesApplyPeakMultiplier() throws {
+    func testEffectivePricesUseOffPeakBaseline() throws {
         let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
         let models = try XCTUnwrap(try? result.get())
         let deepseek = try XCTUnwrap(models.first { $0.id == "deepseek-v4.1-flash" })
 
-        // 基础价 0.15 / 0.6，×2 后 0.3 / 1.2。
-        XCTAssertEqual(deepseek.effectiveInputPrice, 0.3)
-        XCTAssertEqual(deepseek.effectiveOutputPrice, 1.2)
+        // 排序与条形统一按低谷价：API 的 price 就是基准价，倍率只在高峰时段加成。
+        // 因此有 ×2 的模型有效价仍等于 0.15 / 0.6，展示不随当前时间变化。
+        XCTAssertEqual(deepseek.effectiveInputPrice, 0.15)
+        XCTAssertEqual(deepseek.effectiveOutputPrice, 0.6)
         XCTAssertTrue(deepseek.hasPeakMultiplier)
+        XCTAssertEqual(deepseek.peakFactor, 2)
 
         // 无倍率的模型有效价等于基础价。
         let jev = try XCTUnwrap(models.first { $0.id == "jev-1.14" })
@@ -422,11 +424,12 @@ final class OpenCodeGoQuotaTests: XCTestCase {
     func testPurchasingPowerSortsCheapestFirst() throws {
         let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
         let models = try XCTUnwrap(try? result.get())
-        let sorted = OpenCodeGoModelRanking.rows(models: models, sort: .outputValue, tier: .go)
+        let rows = models.map { CatalogRowModel(go: $0, tier: .go) }
+        let sorted = CatalogRanking.rows(models: rows, sort: .outputValue)
 
-        // 输出口径：iceman 完全免费（+∞）最前；deepseek 有效输出价 $1.2/M 最贵，排最后。
-        XCTAssertEqual(sorted.first?.id, "iceman-contributor-free")
-        XCTAssertEqual(sorted.last?.id, "deepseek-v4.1-flash")
+        // 输出口径：iceman 完全免费（+∞）最前；deepseek 输出价 $0.6/M 最贵，排最后。
+        XCTAssertEqual(sorted.first?.displayName, "Iceman Contributor Free")
+        XCTAssertEqual(sorted.last?.displayName, "DeepSeek V4.1 Flash 1017")
     }
 
     func testBlendedPurchasingPowerUsesWeightedPrice() throws {
@@ -434,16 +437,17 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         let models = try XCTUnwrap(try? result.get())
         let deepseek = try XCTUnwrap(models.first { $0.id == "deepseek-v4.1-flash" })
 
-        // 有效价 in 0.3 / out 1.2（×2 后），按 75:25 加权 = 0.225 + 0.3 = 0.525。
-        let blended = try XCTUnwrap(GoModelSort.blendedUnitPrice(deepseek))
-        XCTAssertEqual(blended, 0.525, accuracy: 0.0001)
+        // 低谷价 in 0.15 / out 0.6，按 75:25 加权 = 0.1125 + 0.15 = 0.2625。
+        let blended = try XCTUnwrap(CatalogSort.blendedUnitPrice(input: 0.15, output: 0.6))
+        XCTAssertEqual(blended, 0.2625, accuracy: 0.0001)
 
-        let power = try XCTUnwrap(GoModelSort.blendedValue.value(for: deepseek, tier: .go))
-        XCTAssertEqual(power, 1_000_000 / 0.525, accuracy: 1)
+        let row = CatalogRowModel(go: deepseek, tier: .go)
+        let power = try XCTUnwrap(CatalogSort.blendedValue.value(for: row))
+        XCTAssertEqual(power, 1_000_000 / 0.2625, accuracy: 1)
     }
 
     func testBlendedIsDefaultFirstCase() {
-        XCTAssertEqual(GoModelSort.allCases.first, .blendedValue)
+        XCTAssertEqual(CatalogSort.allCases.first, .blendedValue)
     }
 
     func testSpecialModelsAreNotRanked() throws {
@@ -461,9 +465,111 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         let jev = try XCTUnwrap(models.first { $0.id == "jev-1.14" })
 
         // 输出价 0 时按输入价 0.042 计算购买力，而不是当成免费。
-        let power = try XCTUnwrap(GoModelSort.outputValue.value(for: jev, tier: .go))
+        let row = CatalogRowModel(go: jev, tier: .go)
+        let power = try XCTUnwrap(CatalogSort.outputValue.value(for: row))
         XCTAssertTrue(power.isFinite, "输出不单独收费时不应返回 +∞")
         XCTAssertEqual(power, 1_000_000 / 0.042, accuracy: 1)
+    }
+
+    // MARK: - models.dev 展示目录
+
+    /// 目录与计价共用同一次解码：`api.json` 里只切出白名单 provider，
+    /// 已下线模型不进目录，类型缺失时按「有文本输出即 chat」归一。
+    func testModelsDevCatalogExtractsProvidersAndSkipsDeprecated() throws {
+        let json = """
+        {
+          "anthropic": {
+            "name": "Anthropic",
+            "models": {
+              "claude-sonnet-5": {
+                "name": "Claude Sonnet 5",
+                "cost": {"input": 2, "output": 10, "cache_read": 0.2},
+                "limit": {"context": 1000000, "output": 128000},
+                "modalities": {"input": ["text"], "output": ["text"]},
+                "release_date": "2026-06-29",
+                "open_weights": false
+              },
+              "claude-old": {
+                "name": "Claude Old",
+                "status": "deprecated",
+                "cost": {"input": 9, "output": 9},
+                "modalities": {"input": ["text"], "output": ["text"]}
+              }
+            }
+          },
+          "openai": {
+            "name": "OpenAI",
+            "models": {
+              "text-embedding-3-small": {
+                "name": "text-embedding-3-small",
+                "type": "embedding",
+                "cost": {"input": 0.02, "output": 0},
+                "limit": {"context": 8191, "output": 0},
+                "modalities": {"input": ["text"], "output": ["text"]}
+              }
+            }
+          },
+          "google": {"name": "Google", "models": {"gemini-embedding-2": {"name": "Gemini Embedding 2", "type": "embedding", "cost": {"input": 0.1, "output": 0}, "modalities": {"input": ["text"], "output": ["text"]}}}},
+          "commandcode": {"name": "CommandCode", "models": {"stealth/glyph-cluster:free": {"name": "Glyph Cluster", "cost": {"input": 0, "output": 0}, "modalities": {"input": ["text"], "output": ["text"]}}}},
+          "reseller": {"name": "Reseller", "models": {"whatever": {"cost": {"input": 1, "output": 1}}}}
+        }
+        """
+
+        let decoded = try ModelsDevPricingDecoder.decode(Data(json.utf8))
+        XCTAssertEqual(Set(decoded.providerCatalogs.keys), ["anthropic", "openai", "google", "commandcode"])
+
+        let anthropic = try XCTUnwrap(decoded.providerCatalogs["anthropic"])
+        XCTAssertEqual(anthropic.name, "Anthropic")
+        // deprecated 的 claude-old 不进目录。
+        XCTAssertEqual(anthropic.models.map(\.id), ["claude-sonnet-5"])
+
+        let sonnet = try XCTUnwrap(anthropic.models.first)
+        XCTAssertEqual(sonnet.type, "chat")
+        XCTAssertEqual(sonnet.inputPrice, 2)
+        XCTAssertEqual(sonnet.outputPrice, 10)
+        XCTAssertEqual(sonnet.cacheReadPrice, 0.2)
+        XCTAssertEqual(sonnet.contextLimit, 1_000_000)
+        XCTAssertEqual(sonnet.outputLimit, 128_000)
+        XCTAssertEqual(sonnet.releaseDate, "2026-06-29")
+        XCTAssertEqual(sonnet.openWeights, false)
+
+        // 显式标注的 embedding 保持原类型，不会被当成 chat。
+        XCTAssertEqual(decoded.providerCatalogs["openai"]?.models.first?.type, "embedding")
+        // 未知 provider 不进入目录。
+        XCTAssertNil(decoded.providerCatalogs["reseller"])
+    }
+
+    /// 目录行进入统一行模型后，只有 chat 参与排名，免费模型购买力为 +∞。
+    func testModelsDevCatalogRowsNormalizeIntoCatalogRowModel() throws {
+        let json = """
+        {
+          "anthropic": {"name": "Anthropic", "models": {
+            "claude-sonnet-5": {"name": "Claude Sonnet 5", "cost": {"input": 2, "output": 10}, "modalities": {"input": ["text"], "output": ["text"]}}
+          }},
+          "openai": {"name": "OpenAI", "models": {}},
+          "google": {"name": "Google", "models": {
+            "gemma-free": {"name": "Gemma Free", "cost": {"input": 0, "output": 0}, "modalities": {"input": ["text"], "output": ["text"]}}
+          }},
+          "commandcode": {"name": "CommandCode", "models": {}}
+        }
+        """
+
+        let decoded = try ModelsDevPricingDecoder.decode(Data(json.utf8))
+        let sonnet = CatalogRowModel(dev: try XCTUnwrap(decoded.providerCatalogs["anthropic"]?.models.first))
+        XCTAssertTrue(sonnet.isRankedLLM)
+        XCTAssertFalse(sonnet.isFree)
+        XCTAssertNil(sonnet.monthlyAllowance)
+        XCTAssertEqual(try XCTUnwrap(CatalogSort.blendedValue.value(for: sonnet)), 1_000_000 / 5, accuracy: 1)
+
+        let free = CatalogRowModel(dev: try XCTUnwrap(decoded.providerCatalogs["google"]?.models.first))
+        XCTAssertTrue(free.isFree)
+        XCTAssertEqual(CatalogSort.blendedValue.value(for: free), .infinity)
+
+        // 月额度只属于 OpenCode Go：非 Go 数据源不提供该排序口径。
+        XCTAssertFalse(ModelCatalogSource.anthropic.supportsTierAllowance)
+        XCTAssertTrue(ModelCatalogSource.openCodeGo.supportsTierAllowance)
+        XCTAssertNil(ModelCatalogSource.openCodeGo.modelsDevProviderID)
+        XCTAssertEqual(ModelCatalogSource.commandcode.modelsDevProviderID, "commandcode")
     }
 
     // MARK: - Helpers

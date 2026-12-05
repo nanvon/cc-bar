@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import os
 
 /// LiteLLM / models.dev 远端价格目录：内存快照 + 磁盘缓存 + 后台刷新（stale-while-revalidate）。
@@ -121,6 +122,53 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
             guard let self else { return }
             _ = await self.performRefresh(force: false)
             self.refreshRunning.withLock { $0 = false }
+        }
+    }
+
+    /// 供「模型」页使用：按现有到期 / 退避规则决定是否刷新，并等到本次刷新结束。
+    /// 页面需要刷新后的目录，不能像扫描链路那样只发起不等待；复用同一套
+    /// `refreshIfNeeded` 判断，避免页面自己再写一份 24 小时 / 失败退避逻辑。
+    ///
+    /// 例外：从旧版本升上来的缓存只有计价 rates、没有 provider 目录，此时即使没到
+    /// 24 小时也要补拉一次，否则页面会一直空着（`refreshSource` 同时会忽略 ETag，
+    /// 保证这次拿到的是 200 而不是 304）。
+    func refreshIfNeededAndWait() async {
+        let missingCatalogs = state.withLock { catalog in
+            (catalog.pending ?? catalog.active).modelsDev.providerCatalogs.isEmpty
+        }
+        if missingCatalogs {
+            _ = await forceRefreshModelsDevCatalog(ignoresETag: true)
+        } else {
+            refreshIfNeeded()
+            await waitForRefreshCompletion()
+        }
+    }
+
+    /// 「模型」页手动刷新：只强制刷新 models.dev 源（展示目录来自它），
+    /// 不连带重下 LiteLLM —— 那份只服务计价，点一下页面刷新没有必要一起重拉。
+    func forceRefreshModelsDevCatalog(ignoresETag: Bool = false) async -> Bool {
+        #if DEBUG
+        if testOverridesStorage.withLock({ $0.networkDisabled }) { return false }
+        #endif
+        while !beginRefresh() {
+            await waitForRefreshCompletion()
+        }
+        let succeeded = await refreshSource(
+            url: Self.modelsDevURL,
+            source: .modelsDev,
+            force: true,
+            ignoresETag: ignoresETag,
+            decode: ModelsDevPricingDecoder.decode
+        )
+        refreshRunning.withLock { $0 = false }
+        return succeeded
+    }
+
+    /// 展示目录的最新快照（pending 优先）。只读，不提交扫描边界。
+    func catalogSnapshot() -> (catalogs: [String: ProviderCatalog], fetchedAt: Date?) {
+        state.withLock { catalog in
+            let payload = catalog.pending ?? catalog.active
+            return (payload.modelsDev.providerCatalogs, payload.modelsDev.fetchedAt)
         }
     }
 
@@ -250,6 +298,7 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
         url: URL,
         source: Source,
         force: Bool,
+        ignoresETag: Bool = false,
         decode: @Sendable (Data) throws -> DecodedPricingRates
     ) async -> Bool {
         let now = Date()
@@ -260,7 +309,8 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
         }
         guard due else { return false }
 
-        switch await PricingCatalogClient.fetch(url: url, etag: previousSource.etag) {
+        let etag = ignoresETag ? nil : previousSource.etag
+        switch await PricingCatalogClient.fetch(url: url, etag: etag) {
         case .success(.notModified):
             mutatePending { payload in
                 source.update(&payload) {
@@ -297,6 +347,10 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
                         // Fast 支持可能下线，但历史日志仍需按最后可靠价格计费；新增/改价覆盖，缺失不删除。
                         $0.codexFastRates.merge(rates.codexFast) { _, new in new }
                         $0.claudeFastRates.merge(rates.claudeFast) { _, new in new }
+                        // 目录是展示用的完整快照，直接替换：上游下线的模型不应该继续留在页面上。
+                        if !rates.providerCatalogs.isEmpty {
+                            $0.providerCatalogs = rates.providerCatalogs
+                        }
                         $0.etag = newEtag
                         $0.fetchedAt = now
                         $0.failedAt = nil
@@ -383,6 +437,90 @@ enum PricingCatalogClient {
         default:
             return .failure(.http(http.statusCode))
         }
+    }
+}
+
+/// 供「模型」页观察的 models.dev 目录快照。
+///
+/// `PricingCatalogStore` 是带锁的同步 class（被计价链路同步调用），不能直接给 SwiftUI 观察。
+/// 这里做一层薄的 `@Observable` 桥：页面触发刷新后，从 store 取一份快照放进可观察属性。
+/// 它不持有计价逻辑，也不改 `PricingCatalogStore` 的线程模型。
+@Observable
+@MainActor
+final class ModelsCatalogStore {
+    static let shared = ModelsCatalogStore()
+
+    /// providerID → 目录。空字典表示还没拉到数据。
+    private(set) var catalogs: [String: ProviderCatalog] = [:]
+    private(set) var fetchedAt: Date?
+    private(set) var isRefreshing = false
+    private(set) var lastError: String?
+
+    private var refreshTask: Task<Void, Never>?
+
+    private init() {
+        reloadFromDisk()
+    }
+
+    /// 首次进入页面 / 切换数据源时调用：按现有到期规则刷新（或补拉缺失目录），然后重读快照。
+    func refreshIfNeeded() async {
+        guard !isRefreshing else { return }
+        if !catalogs.isEmpty, let fetchedAt,
+           Date().timeIntervalSince(fetchedAt) < 24 * 3600 {
+            return
+        }
+        await PricingCatalogStore.shared.refreshIfNeededAndWait()
+        reloadFromSnapshot()
+    }
+
+    /// 手动 / 定时刷新。并发调用复用同一个任务。
+    /// `refreshTask` 由任务自身在结束时清空，避免第二次调用拿到已完成的任务就提前返回。
+    func refresh() async {
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let task = Task { [weak self] in
+            await self?.performRefresh(force: true)
+            self?.refreshTask = nil
+        }
+        refreshTask = task
+        await task.value
+    }
+
+    /// 手动刷新：强制重拉 models.dev 目录（忽略 ETag，确保拿到完整内容）。
+    private func performRefresh(force: Bool) async {
+        if force { isRefreshing = true }
+        defer { if force { isRefreshing = false } }
+
+        if force {
+            _ = await PricingCatalogStore.shared.forceRefreshModelsDevCatalog()
+        } else {
+            await PricingCatalogStore.shared.refreshIfNeededAndWait()
+        }
+        reloadFromSnapshot()
+    }
+
+    /// 把 `PricingCatalogStore` 的最新快照同步到可观察属性。
+    private func reloadFromSnapshot() {
+        let snapshot = PricingCatalogStore.shared.catalogSnapshot()
+        guard !snapshot.catalogs.isEmpty else {
+            // 网络失败且磁盘也没有目录：保留空态，并把原因带出去。
+            lastError = tr("No catalogue available yet.", "暂时没有可用的目录数据。")
+            return
+        }
+        catalogs = snapshot.catalogs
+        fetchedAt = snapshot.fetchedAt
+        lastError = nil
+        AppLog.info(.pricing, "models catalog loaded providers=\(snapshot.catalogs.count)")
+    }
+
+    /// 冷启动直接用磁盘缓存，不必先联网。
+    private func reloadFromDisk() {
+        let snapshot = PricingCatalogStore.shared.catalogSnapshot()
+        guard !snapshot.catalogs.isEmpty else { return }
+        catalogs = snapshot.catalogs
+        fetchedAt = snapshot.fetchedAt
     }
 }
 

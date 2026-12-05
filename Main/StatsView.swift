@@ -348,8 +348,8 @@ enum StatsViewMode: Hashable, CaseIterable {
     case projects
     /// 额度：当前周期卡 + 额度变化时间线（原 Cycles 与 Timeline 合并）。
     case quota
-    /// OpenCode Go 公开模型目录：每百万 token 单价与分套餐月额度。
-    case goModels
+    /// 模型目录：OpenCode Go 公开端点 + models.dev 的 Claude / Codex / Gemini / Command Code。
+    case models
 
     /// 顶栏页面标题，与侧栏视图项同名。
     @MainActor
@@ -359,7 +359,7 @@ enum StatsViewMode: Hashable, CaseIterable {
         case .conversations: return tr("Conversations", "对话")
         case .projects: return tr("Projects", "项目")
         case .quota: return tr("Quota", "额度")
-        case .goModels: return tr("Go Models", "Go 模型")
+        case .models: return tr("Models", "模型")
         }
     }
 }
@@ -485,8 +485,8 @@ struct StatsView: View {
                         }
                         .onScrolledPastTop { canvasScrolled = $0 }
                     }
-                case .goModels:
-                    GoModelsView()
+                case .models:
+                    ModelsView(source: $session.modelsSource, sort: $session.modelsSort)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
             }
@@ -519,7 +519,7 @@ struct StatsView: View {
     /// 概览 / 额度页是卡片，静止时只靠间距与顶栏分开，内容滚到顶栏下方后才显示。
     private var showsTopBarDivider: Bool {
         switch viewMode {
-        case .conversations, .projects, .goModels: return true
+        case .conversations, .projects, .models: return true
         case .overview, .quota: return canvasScrolled
         }
     }
@@ -547,7 +547,7 @@ struct StatsView: View {
             overviewContent(canvasWidth: canvasWidth, canvasHeight: canvasHeight, isWide: isWide)
         case .quota:
             quotaContent(isWide: isWide)
-        case .conversations, .projects, .goModels:
+        case .conversations, .projects, .models:
             EmptyView()
         }
     }
@@ -809,12 +809,12 @@ struct StatsView: View {
             // 与本地日志和额度周期都无关。
             sidebarGroup(title: "Pricing", chinese: "定价") {
                 sidebarItem(
-                    english: "Go Models",
-                    chinese: "Go 模型",
+                    english: "Models",
+                    chinese: "模型",
                     icon: "chart.bar.doc.horizontal",
-                    active: viewMode == .goModels
+                    active: viewMode == .models
                 ) {
-                    viewMode = .goModels
+                    viewMode = .models
                 }
             }
 
@@ -905,8 +905,8 @@ struct StatsView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
         case .quota:
             EmptyView()
-        case .goModels:
-            GoModelsTopBarDetail()
+        case .models:
+            ModelsTopBarDetail(source: session.modelsSource)
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -2501,8 +2501,8 @@ struct StatsTopBar<Detail: View>: View {
     /// 顶栏可用宽度的实测值。
     @State private var availableWidth: CGFloat = 0
 
-    /// 额度页没有时间范围概念；Go 模型页是远端公开目录，同样与用量时间无关。
-    private var showsRangeControls: Bool { mode != .quota && mode != .goModels }
+    /// 额度页没有时间范围概念；模型页是远端公开目录，同样与用量时间无关。
+    private var showsRangeControls: Bool { mode != .quota && mode != .models }
 
     /// 一行放不下时拆两行。可用宽度和一行宽度都来自探针；探针未测出前先按一行排，
     /// 避免常见的宽窗口首帧先闪一下两行。
@@ -3916,13 +3916,11 @@ private struct PeakAwareBar: View {
         .frame(height: height)
     }
 }
-
-/// 模型详情面板：点击行后弹出，把该模型抓到的全部字段按「价格 / 高峰 / 能力 / 身份」
-/// 四组排版展示。列表行只放得下最关键的几个数字，这里是完整信息。
-private struct GoModelDetailSheet: View {
-    let model: OpenCodeGoModel
-    let sort: GoModelSort
-    let tier: OpenCodeGoTier
+/// 模型详情面板：点击行后弹出，把该模型抓到的全部字段按「价格 / 高峰 / 限制 / 能力 / 身份」
+/// 五组排版展示。列表行只放得下最关键的几个数字，这里是完整信息。
+private struct CatalogDetailSheet: View {
+    let model: CatalogRowModel
+    let source: ModelCatalogSource
 
     @Environment(\.dismiss) private var dismiss
 
@@ -3958,7 +3956,7 @@ private struct GoModelDetailSheet: View {
                 Text(model.displayName)
                     .font(.system(size: 15, weight: .semibold))
                 HStack(spacing: 6) {
-                    Text(model.type ?? "—")
+                    Text(model.type)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5)
@@ -3968,12 +3966,12 @@ private struct GoModelDetailSheet: View {
                                 .fill(Color.secondary.opacity(0.14))
                         )
                     if let factor = model.peakFactor {
-                        Text(verbatim: "↑×\(GoModelsPriceFormat.plain(factor))")
+                        Text(verbatim: "↑×\(CatalogPriceFormat.plain(factor))")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(peakTint)
                     }
                 }
-                // API 自带的简介：解释这个模型的定位，比逐项列字段更省事。
+                // 简介：解释这个模型的定位，比逐项列字段更省事。
                 if let description = model.description, !description.isEmpty {
                     Text(description)
                         .font(.system(size: 10.5))
@@ -4002,22 +4000,26 @@ private struct GoModelDetailSheet: View {
                 Divider().padding(.vertical, 2)
                 row(
                     tr("Blended (75:25)", "综合（75:25）"),
-                    price(GoModelSort.blendedUnitPrice(model)),
+                    price(CatalogSort.blendedUnitPrice(model)),
                     emphasized: true
                 )
                 row(
                     tr("Purchasing power", "每 $1 可得"),
                     model.isFree
                         ? tr("free", "免费")
-                        : GoModelsPriceFormat.compactTokens(
-                            GoModelSort.blendedValue.value(for: model, tier: tier) ?? 0
-                        ) + " tokens",
+                        // 固定用综合口径：这一行紧跟在 Blended 之后，两者必须是同一把尺子，
+                        // 不能跟着页面上选中的 Input / Output 排序口径漂移。
+                        : CatalogPriceFormat.compactTokens(CatalogSort.blendedValue.value(for: model) ?? 0)
+                            + " tokens",
                     emphasized: true
                 )
-                row(
-                    tr("\(tier.displayName) monthly quota", "\(tier.displayName) 月额度"),
-                    tier.monthlyAllowance(model).map { "$\(GoModelsPriceFormat.plain($0))" } ?? "—"
-                )
+                if let allowance = model.monthlyAllowance {
+                    row(
+                        tr("\(SettingsStore.shared.opencodeGoTier.displayName) monthly quota",
+                           "\(SettingsStore.shared.opencodeGoTier.displayName) 月额度"),
+                        "$\(CatalogPriceFormat.plain(allowance))"
+                    )
+                }
             }
         }
     }
@@ -4027,7 +4029,7 @@ private struct GoModelDetailSheet: View {
             VStack(spacing: 6) {
                 row(
                     tr("Peak multiplier", "高峰倍率"),
-                    model.peakFactor.map { "↑×\(GoModelsPriceFormat.plain($0))" } ?? "—",
+                    model.peakFactor.map { "↑×\(CatalogPriceFormat.plain($0))" } ?? "—",
                     tint: peakTint
                 )
                 row(
@@ -4057,11 +4059,11 @@ private struct GoModelDetailSheet: View {
             VStack(spacing: 6) {
                 row(
                     tr("Context window", "上下文窗口"),
-                    model.limit?.context.map { StatsFormatter.compactToken($0) + " (\($0))" } ?? "—"
+                    model.contextLimit.map { StatsFormatter.compactToken($0) + " (\($0))" } ?? "—"
                 )
                 row(
                     tr("Max output", "最大输出"),
-                    model.limit?.output.map { StatsFormatter.compactToken($0) + " (\($0))" } ?? "—"
+                    model.outputLimit.map { StatsFormatter.compactToken($0) + " (\($0))" } ?? "—"
                 )
             }
         }
@@ -4098,11 +4100,12 @@ private struct GoModelDetailSheet: View {
     private var identitySection: some View {
         section(tr("Identity", "标识")) {
             VStack(spacing: 6) {
-                row(tr("Model ID", "模型 ID"), model.id, mono: true)
+                row(tr("Source", "数据源"), source.label)
+                row(tr("Model ID", "模型 ID"), model.rawID, mono: true)
                 if let canonical = model.canonicalId {
                     row(tr("Canonical ID", "规范 ID"), canonical, mono: true)
                 }
-                if let featured = model.go?.featured {
+                if let featured = model.featured {
                     row(tr("Featured", "推荐"), featured ? tr("Yes", "是") : tr("No", "否"))
                 }
                 if let openWeights = model.openWeights {
@@ -4152,7 +4155,7 @@ private struct GoModelDetailSheet: View {
 
     private func price(_ value: Double?) -> String {
         guard let value else { return "—" }
-        return "$\(GoModelsPriceFormat.plain(value))"
+        return "$\(CatalogPriceFormat.plain(value))"
     }
 
     private var peakTint: Color {
@@ -4168,16 +4171,50 @@ private extension Decimal {
     }
 }
 
-// MARK: - Go 模型与价格
+// MARK: - 模型与价格（OpenCode Go + models.dev）
 //
-// 见 docs/界面布局.md「Go 模型」。数据源是 OpenCode Go 的公开模型目录
-// (`GET https://opencode.ai/inference/go/v1/models`，无需鉴权)，由
-// `OpenCodeGoModelsStore` 持有：5 小时自动刷新 + 手动刷新，失败保留旧数据。
+// 页内按数据源切换：
+// - OpenCode Go：`GET https://opencode.ai/inference/go/v1/models`，带档位月额度与高峰倍率，
+//   由 `OpenCodeGoModelsStore` 持有（5 小时刷新 + 手动刷新，失败保留旧数据）
+// - Claude / Codex / Gemini / Command Code：models.dev 目录，随 `PricingCatalogStore`
+//   既有的 24 小时刷新一起更新，不额外发请求
+//
+// 两种数据源在 UI 层归一成 `CatalogRowModel`，排序、条形、详情共用一套逻辑。
 // 本页与本地用量、额度周期都无关，所以不走概览 / 额度共用的画布，而是整页 + 内部滚动。
+
+/// 模型目录的数据源。顺序即页内分段控件顺序，`openCodeGo` 固定为默认。
+/// 值是品牌名，中英文一致，不需要走 `tr`。
+enum ModelCatalogSource: String, CaseIterable, Identifiable, Hashable {
+    case openCodeGo
+    case anthropic
+    case openai
+    case google
+    case commandcode
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .openCodeGo: return "OpenCode Go"
+        case .anthropic: return "Claude"
+        case .openai: return "Codex"
+        case .google: return "Gemini"
+        case .commandcode: return "Command Code"
+        }
+    }
+
+    /// models.dev 的 provider key；OpenCode Go 走独立端点，没有 key。
+    var modelsDevProviderID: String? {
+        self == .openCodeGo ? nil : rawValue
+    }
+
+    /// 只有 OpenCode Go 的公开端点按模型返回套餐月额度，其他订阅是百分比窗口，没有这个概念。
+    var supportsTierAllowance: Bool { self == .openCodeGo }
+}
 
 /// 排序口径。全部按「性价比」降序：1 美元能买到的量与价格成反比，所以便宜的在最上、最贵的在最下。
 /// 条形长度与右侧数值始终取同一口径，避免两套刻度。
-enum GoModelSort: String, CaseIterable, Identifiable {
+enum CatalogSort: String, CaseIterable, Identifiable {
     /// 综合购买力：按默认 3:1 的输入/输出比例混合后的每美元 token 数（默认选中）。
     /// 大多数用户只是想瞄一眼「哪个模型更划算」，不想逐个看单价再心算。
     case blendedValue
@@ -4185,7 +4222,7 @@ enum GoModelSort: String, CaseIterable, Identifiable {
     case inputValue
     /// 1 美元能买到的 output token 数。
     case outputValue
-    /// 所选档位的月额度（月额度越高，同样的钱在订阅里更耐用）。
+    /// 所选档位的月额度（月额度越高，同样的钱在订阅里更耐用）。只有 OpenCode Go 有。
     case allowance
 
     var id: String { rawValue }
@@ -4205,37 +4242,36 @@ enum GoModelSort: String, CaseIterable, Identifiable {
     static let blendedInputShare: Double = 0.75
     static let blendedOutputShare: Double = 0.25
 
-    /// 排序与条形用的数值。购买力 = 1M / 有效单价（已计入高峰倍率）。
+    /// 排序与条形用的数值。购买力 = 1M / 单价。
     /// - 综合口径：按 3:1 把输入/输出价加权成一个综合单价，再取倒数
-    /// - 单价为 0 且输入输出都免费 → `+∞`（真·免费，排最上）
+    /// - 输入输出都为 0 → `+∞`（真·免费，排最上）
     /// - output 价为 0 但 input 要钱（decision / embedding 常见）→ 退回按 input 价算，
     ///   否则会把「输出不单独收费」误读成「完全免费」
     /// - 未标注价格 → nil
-    func value(for model: OpenCodeGoModel, tier: OpenCodeGoTier) -> Double? {
+    func value(for row: CatalogRowModel) -> Double? {
         switch self {
         case .blendedValue:
-            if model.isFree { return .infinity }
-            guard let blended = Self.blendedUnitPrice(model) else { return nil }
+            if row.isFree { return .infinity }
+            guard let blended = Self.blendedUnitPrice(input: row.inputPrice, output: row.outputPrice) else {
+                return nil
+            }
             return Self.purchasingPower(unitPrice: blended)
         case .outputValue:
-            if model.isFree { return .infinity }
-            let price = model.effectiveOutputPrice.flatMap { $0 > 0 ? $0 : nil }
-                ?? model.effectiveInputPrice
-            return Self.purchasingPower(unitPrice: price)
+            if row.isFree { return .infinity }
+            let price = row.outputPrice.flatMap { $0 > 0 ? $0 : nil } ?? row.inputPrice
+            return Self.purchasingPower(unitPrice: Self.sanitized(price))
         case .inputValue:
-            if model.isFree { return .infinity }
-            return Self.purchasingPower(unitPrice: model.effectiveInputPrice)
+            if row.isFree { return .infinity }
+            return Self.purchasingPower(unitPrice: Self.sanitized(row.inputPrice))
         case .allowance:
-            return tier.monthlyAllowance(model)
+            return row.monthlyAllowance
         }
     }
 
-    /// 综合单价 = 输入价 × 75% + 输出价 × 25%（用有效价，含高峰倍率）。
+    /// 综合单价 = 输入价 × 75% + 输出价 × 25%。
     /// 缺一边时用另一边代替，两边都缺返回 nil。
-    static func blendedUnitPrice(_ model: OpenCodeGoModel) -> Double? {
-        let input = model.effectiveInputPrice
-        let output = model.effectiveOutputPrice
-        switch (input, output) {
+    static func blendedUnitPrice(input: Double?, output: Double?) -> Double? {
+        switch (sanitized(input), sanitized(output)) {
         case let (i?, o?):
             return i * blendedInputShare + o * blendedOutputShare
         case (let i?, nil):
@@ -4247,13 +4283,17 @@ enum GoModelSort: String, CaseIterable, Identifiable {
         }
     }
 
+    static func blendedUnitPrice(_ row: CatalogRowModel) -> Double? {
+        blendedUnitPrice(input: row.inputPrice, output: row.outputPrice)
+    }
+
     /// 悬停提示用的拆解文案，例如 `Input $4 × 75% + Output $20 × 25% = $8/M`。
     @MainActor
-    func blendedExplanation(_ model: OpenCodeGoModel) -> String {
-        let input = model.effectiveInputPrice
-        let output = model.effectiveOutputPrice
-        let blended = Self.blendedUnitPrice(model)
-        let blendedText = blended.map { GoModelsPriceFormat.plain($0) } ?? "—"
+    func blendedExplanation(_ row: CatalogRowModel) -> String {
+        let input = Self.sanitized(row.inputPrice)
+        let output = Self.sanitized(row.outputPrice)
+        let blended = Self.blendedUnitPrice(row)
+        let blendedText = blended.map { CatalogPriceFormat.plain($0) } ?? "—"
         guard let i = input, let o = output else {
             return tr(
                 "Blended at a \(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) input/output ratio = $\(blendedText) per million tokens.",
@@ -4261,9 +4301,15 @@ enum GoModelSort: String, CaseIterable, Identifiable {
             )
         }
         return tr(
-            "\(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) input/output blend: Input $\(GoModelsPriceFormat.plain(i)) + Output $\(GoModelsPriceFormat.plain(o)) = $\(blendedText) per million tokens.",
-            "按 \(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) 的输入/输出比例：Input $\(GoModelsPriceFormat.plain(i)) + Output $\(GoModelsPriceFormat.plain(o)) = 每百万 token $\(blendedText)。"
+            "\(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) input/output blend: Input $\(CatalogPriceFormat.plain(i)) + Output $\(CatalogPriceFormat.plain(o)) = $\(blendedText) per million tokens.",
+            "按 \(Int(Self.blendedInputShare * 100)):\(Int(Self.blendedOutputShare * 100)) 的输入/输出比例：Input $\(CatalogPriceFormat.plain(i)) + Output $\(CatalogPriceFormat.plain(o)) = 每百万 token $\(blendedText)。"
         )
+    }
+
+    /// 负数、NaN、无穷都当作未标注，避免排序和条长出现脏值。
+    static func sanitized(_ price: Double?) -> Double? {
+        guard let price, price.isFinite, price >= 0 else { return nil }
+        return price
     }
 
     /// 1 美元能买到的 token 数。`nil` = 未标注价格；`+∞` = 免费。
@@ -4274,18 +4320,108 @@ enum GoModelSort: String, CaseIterable, Identifiable {
     }
 }
 
-/// Go 模型页专用的排序分段控件。
+/// UI 层统一的行模型：OpenCode Go 与 models.dev 两种数据源都归一到这里。
+/// 排序、条形比例、详情面板只认这个结构，不再区分数据源。
+struct CatalogRowModel: Identifiable {
+    /// 列表身份，带数据源前缀，避免两个 provider 的同名模型撞 id。
+    let id: String
+    /// 服务端返回的原始模型 id（不含前缀），详情面板展示用。
+    let rawID: String
+    let displayName: String
+    /// `chat` / `decision` / `embedding` / `image` / `speech` / `realtime` / `other`。
+    /// 只有 `chat` 参与购买力排名。
+    let type: String
+    let canonicalId: String?
+    let inputPrice: Double?
+    let outputPrice: Double?
+    let cacheReadPrice: Double?
+    /// 高峰时段加价倍率（低谷价为基准）。没有时段倍率的模型为 nil。
+    let peakFactor: Double?
+    /// 高峰时段的周占比（0...1），只用于详情面板。
+    let peakHoursShare: Double
+    let contextLimit: Int?
+    let outputLimit: Int?
+    let family: String?
+    let knowledge: String?
+    let releaseDate: String?
+    let lastUpdated: String?
+    let description: String?
+    let openWeights: Bool?
+    let featured: Bool?
+    /// 当前所选档位的月额度。非 Go 数据源或该模型无额度时为 nil。
+    let monthlyAllowance: Double?
+
+    var isFree: Bool { inputPrice == 0 && outputPrice == 0 }
+    var isRankedLLM: Bool { type == "chat" }
+    var hasPeakMultiplier: Bool { (peakFactor ?? 1) > 1 }
+}
+
+extension CatalogRowModel {
+    init(go model: OpenCodeGoModel, tier: OpenCodeGoTier) {
+        self.init(
+            id: "go:\(model.id)",
+            rawID: model.id,
+            displayName: model.displayName,
+            type: model.type ?? "other",
+            canonicalId: model.canonicalId,
+            inputPrice: model.effectiveInputPrice,
+            outputPrice: model.effectiveOutputPrice,
+            cacheReadPrice: model.cacheReadPrice,
+            peakFactor: model.peakFactor,
+            peakHoursShare: model.peakHoursShare,
+            contextLimit: model.limit?.context,
+            outputLimit: model.limit?.output,
+            family: model.family,
+            knowledge: model.knowledge,
+            releaseDate: model.releaseDate,
+            lastUpdated: model.lastUpdated,
+            description: model.description,
+            openWeights: model.openWeights,
+            featured: model.go?.featured,
+            monthlyAllowance: tier.monthlyAllowance(model)
+        )
+    }
+
+    init(dev model: CatalogModel) {
+        self.init(
+            id: "dev:\(model.id)",
+            rawID: model.id,
+            displayName: model.name,
+            type: model.type,
+            canonicalId: nil,
+            inputPrice: model.inputPrice,
+            outputPrice: model.outputPrice,
+            cacheReadPrice: model.cacheReadPrice,
+            peakFactor: nil,
+            peakHoursShare: 0,
+            contextLimit: model.contextLimit,
+            outputLimit: model.outputLimit,
+            family: model.family,
+            knowledge: model.knowledge,
+            releaseDate: model.releaseDate,
+            lastUpdated: model.lastUpdated,
+            description: model.description,
+            openWeights: model.openWeights,
+            featured: nil,
+            monthlyAllowance: nil
+        )
+    }
+}
+
+/// 模型页专用的排序分段控件。
 ///
 /// 与公共 `SegmentedBar` 外观一致，但每个段支持独立的悬停说明 ——
 /// 「综合 Token/$」是加权口径，不解释一下会让人误以为是个明确单价。
-private struct GoModelSortBar: View {
-    @Binding var selection: GoModelSort
+private struct CatalogSortBar: View {
+    @Binding var selection: CatalogSort
+    /// 当前数据源真正支持的排序口径。没有月额度的 provider 不显示 `Monthly`。
+    let cases: [CatalogSort]
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(GoModelSort.allCases) { item in
+            ForEach(cases) { item in
                 segment(item)
             }
         }
@@ -4296,7 +4432,7 @@ private struct GoModelSortBar: View {
         )
     }
 
-    private func segment(_ item: GoModelSort) -> some View {
+    private func segment(_ item: CatalogSort) -> some View {
         let isActive = item == selection
         return Button {
             selection = item
@@ -4320,7 +4456,7 @@ private struct GoModelSortBar: View {
         .help(helpText(for: item))
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
         .overlay(alignment: .leading) {
-            if item != GoModelSort.allCases.first, !isActive {
+            if item != cases.first, !isActive {
                 Rectangle()
                     .fill(Color.primary.opacity(0.12))
                     .frame(width: 1, height: 12)
@@ -4328,22 +4464,22 @@ private struct GoModelSortBar: View {
         }
     }
 
-    private func helpText(for item: GoModelSort) -> String {
+    private func helpText(for item: CatalogSort) -> String {
         switch item {
         case .blendedValue:
             return tr(
-                "Weighted \(Int(GoModelSort.blendedInputShare * 100)):\(Int(GoModelSort.blendedOutputShare * 100)) input/output blend, so one number answers \"which model goes furthest per dollar\". Hover a row to see its exact split.",
-                "按 \(Int(GoModelSort.blendedInputShare * 100)):\(Int(GoModelSort.blendedOutputShare * 100)) 的输入/输出比例加权，用一个数字回答「哪个模型每美元用得最多」。悬停某一行可看该模型的具体拆解。"
+                "Weighted \(Int(CatalogSort.blendedInputShare * 100)):\(Int(CatalogSort.blendedOutputShare * 100)) input/output blend, so one number answers \"which model goes furthest per dollar\". Hover a row to see its exact split.",
+                "按 \(Int(CatalogSort.blendedInputShare * 100)):\(Int(CatalogSort.blendedOutputShare * 100)) 的输入/输出比例加权，用一个数字回答「哪个模型每美元用得最多」。悬停某一行可看该模型的具体拆解。"
             )
         case .inputValue:
             return tr(
-                "Tokens of input you get per $1, at the peak-hour price.",
-                "按高峰时段价格计算，$1 能买到的输入 token 数。"
+                "Tokens of input you get per $1 at list price.",
+                "按标价计算，$1 能买到的输入 token 数。"
             )
         case .outputValue:
             return tr(
-                "Tokens of output you get per $1, at the peak-hour price.",
-                "按高峰时段价格计算，$1 能买到的输出 token 数。"
+                "Tokens of output you get per $1 at list price.",
+                "按标价计算，$1 能买到的输出 token 数。"
             )
         case .allowance:
             return tr(
@@ -4355,15 +4491,40 @@ private struct GoModelSortBar: View {
 }
 
 /// 顶栏右侧的「N 个模型 · X 前更新」与刷新按钮。
-private struct GoModelsTopBarDetail: View {    private let store = OpenCodeGoModelsStore.shared
+private struct ModelsTopBarDetail: View {
+    let source: ModelCatalogSource
+
+    private let goStore = OpenCodeGoModelsStore.shared
+    private let devStore = ModelsCatalogStore.shared
+
+    private var modelCount: Int {
+        switch source {
+        case .openCodeGo: return goStore.models.count
+        default: return devStore.catalogs[source.rawValue]?.models.count ?? 0
+        }
+    }
+
+    private var fetchedAt: Date? {
+        switch source {
+        case .openCodeGo: return goStore.fetchedAt
+        default: return devStore.fetchedAt
+        }
+    }
+
+    private var isRefreshing: Bool {
+        switch source {
+        case .openCodeGo: return goStore.isRefreshing
+        default: return devStore.isRefreshing
+        }
+    }
 
     var body: some View {
         HStack(spacing: 8) {
-            if let fetchedAt = store.fetchedAt {
+            if let fetchedAt {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     Text(verbatim: tr(
-                        "\(store.models.count) models · \(relativeAge(from: fetchedAt, now: context.date)) ago",
-                        "\(store.models.count) 个模型 · \(relativeAge(from: fetchedAt, now: context.date)) 前更新"
+                        "\(modelCount) models · \(CatalogRelativeTime.age(from: fetchedAt, now: context.date)) ago",
+                        "\(modelCount) 个模型 · \(CatalogRelativeTime.age(from: fetchedAt, now: context.date)) 前更新"
                     ))
                     .foregroundStyle(.secondary)
                 }
@@ -4373,9 +4534,14 @@ private struct GoModelsTopBarDetail: View {    private let store = OpenCodeGoMod
             }
 
             Button {
-                Task { await store.refresh() }
+                Task {
+                    switch source {
+                    case .openCodeGo: await goStore.refresh()
+                    default: await devStore.refresh()
+                    }
+                }
             } label: {
-                if store.isRefreshing {
+                if isRefreshing {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: "arrow.clockwise")
@@ -4383,13 +4549,16 @@ private struct GoModelsTopBarDetail: View {    private let store = OpenCodeGoMod
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(store.isRefreshing)
+            .disabled(isRefreshing)
             .help(tr("Refresh now", "立即刷新"))
         }
     }
+}
 
+/// 「X 前更新」的相对时间文案，顶栏与空态共用。
+private enum CatalogRelativeTime {
     @MainActor
-    private func relativeAge(from date: Date, now: Date) -> String {
+    static func age(from date: Date, now: Date) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(date)))
         if seconds < 60 { return tr("\(seconds)s", "\(seconds) 秒") }
         let minutes = seconds / 60
@@ -4400,10 +4569,13 @@ private struct GoModelsTopBarDetail: View {    private let store = OpenCodeGoMod
     }
 }
 
-/// Go 模型页页面容器：首次进入按需拉取，可见期间每 5 小时刷新一次。
-private struct GoModelsView: View {
-    private let store = OpenCodeGoModelsStore.shared
-    @State private var sort: GoModelSort = .blendedValue
+/// 模型页页面容器：数据源切换 + 首次进入按需拉取 + 可见期间定时续刷。
+private struct ModelsView: View {
+    @Binding var source: ModelCatalogSource
+    @Binding var sort: CatalogSort
+
+    private let goStore = OpenCodeGoModelsStore.shared
+    private let devStore = ModelsCatalogStore.shared
 
     /// 档位是用户偏好，直接读写设置（跨启动保留），不再本地存一份 @State 去同步。
     private var tier: Binding<OpenCodeGoTier> {
@@ -4414,59 +4586,83 @@ private struct GoModelsView: View {
     }
 
     var body: some View {
-        GoModelsPricingPanel(
-            store: store,
+        ModelsPricingPanel(
+            source: $source,
             sort: $sort,
-            tier: tier
+            tier: tier,
+            goStore: goStore,
+            devStore: devStore
         )
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        .task {
-            await store.refreshIfNeeded()
-            // 页面可见期间按间隔续刷；视图销毁时 task 自动取消，不会后台轮询。
+        // 切换数据源时重建 task：立刻按新数据源的缓存状态判断是否需要联网。
+        .task(id: source) {
+            await refreshCurrentSource()
+            // 页面可见期间每小时检查一次；两边都有自己的到期判断
+            // （Go 5 小时 / models.dev 24 小时），没到期就是空操作。
             while !Task.isCancelled {
-                let waited = (try? await Task.sleep(for: .seconds(OpenCodeGoModelsStore.refreshInterval))) != nil
+                let waited = (try? await Task.sleep(for: .seconds(3600))) != nil
                 guard waited else { break }
-                await store.refresh()
+                await refreshCurrentSource()
             }
+        }
+    }
+
+    private func refreshCurrentSource() async {
+        switch source {
+        case .openCodeGo: await goStore.refreshIfNeeded()
+        default: await devStore.refreshIfNeeded()
         }
     }
 }
 
-/// 面板主体：标题 + 排序 / 档位控件 + 模型行列表。
-/// 列表分两段：chat 类 LLM（参与购买力排名与条形对比）、其他模型（decision / embedding 等，
-/// 不参与排名，只列参数）。
-private struct GoModelsPricingPanel: View {
-    let store: OpenCodeGoModelsStore
-    @Binding var sort: GoModelSort
+/// 面板主体：标题 + 数据源 / 排序 / 档位控件 + 模型行列表。
+/// 列表分两段：chat 类 LLM（参与购买力排名与条形对比）、其他模型（decision / embedding /
+/// image 等，不参与排名，只列参数）。
+private struct ModelsPricingPanel: View {
+    @Binding var source: ModelCatalogSource
+    @Binding var sort: CatalogSort
     @Binding var tier: OpenCodeGoTier
+    let goStore: OpenCodeGoModelsStore
+    let devStore: ModelsCatalogStore
 
     /// 详情面板的当前模型。用 item 形式，nil 即关闭。
-    @State private var detailModel: OpenCodeGoModel?
+    @State private var detailModel: CatalogRowModel?
+
+    /// 当前数据源的全部行。Go 的月额度随档位重建，所以把 tier 也带进来。
+    private var allRows: [CatalogRowModel] {
+        switch source {
+        case .openCodeGo:
+            return goStore.models.map { CatalogRowModel(go: $0, tier: tier) }
+        default:
+            guard let catalog = devStore.catalogs[source.rawValue] else { return [] }
+            return catalog.models.map(CatalogRowModel.init(dev:))
+        }
+    }
 
     /// 参与排名的 LLM。只包含有可比性价比的 chat 模型。
-    private var chatRows: [OpenCodeGoModel] {
-        OpenCodeGoModelRanking.rows(
-            models: store.models.filter(\.isRankedLLM),
-            sort: sort,
-            tier: tier
-        )
+    private var chatRows: [CatalogRowModel] {
+        CatalogRanking.rows(models: allRows.filter(\.isRankedLLM), sort: sort)
     }
 
     /// 不参与排名的模型，按名称稳定排序。
-    private var otherRows: [OpenCodeGoModel] {
-        store.models
+    private var otherRows: [CatalogRowModel] {
+        allRows
             .filter { !$0.isRankedLLM }
             .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
-    /// 条形图的满宽基准：取 chat 模型在当前口径下的**有限**最大值。
-    /// 免费模型的购买力是 `+∞`（单价 0），若参与取最大值会把其他条全压成 0，
-    /// 所以基准只取有限值；免费模型本身不画条（见 `GoModelRow`）。
+    /// 当前数据源实际支持的排序口径。月额度只有 OpenCode Go 有。
+    private var sortCases: [CatalogSort] {
+        source.supportsTierAllowance
+            ? CatalogSort.allCases
+            : CatalogSort.allCases.filter { $0 != .allowance }
+    }
+
     /// chat 模型在当前口径下的取值区间，供行内做 Min-Max 线性归一化。
     /// 只统计画条的模型（排除免费 / 无价 / 非有限值），否则 min 会被 0 拉偏。
     private var scaleBounds: (min: Double, max: Double)? {
-        let values = chatRows.compactMap { sort.value(for: $0, tier: tier) }
+        let values = chatRows.compactMap { sort.value(for: $0) }
             .filter { $0.isFinite && $0 > 0 }
         guard let minValue = values.min(), let maxValue = values.max() else { return nil }
         return (minValue, maxValue)
@@ -4482,39 +4678,63 @@ private struct GoModelsPricingPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .ccPanel(cornerRadius: 12)
         .sheet(item: $detailModel) { model in
-            GoModelDetailSheet(model: model, sort: sort, tier: tier)
+            CatalogDetailSheet(model: model, source: source)
+        }
+        .onChange(of: source) { _, newSource in
+            // 月额度只属于 Go；切到别的数据源时把排序落回默认，避免出现空列表。
+            if !newSource.supportsTierAllowance, sort == .allowance {
+                sort = .blendedValue
+            }
         }
     }
 
     private var header: some View {
-        // 两行布局：窄窗口下把控件挤到第二行，避免总宽超出把内容顶出边界。
+        // 三行布局：标题 / 数据源 + 档位 / 排序。窄窗口下也不会把控件挤出边界。
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(tr("Go models & pricing", "Go 模型与价格"))
+                Text(tr("Models & pricing", "模型与价格"))
                     .font(.system(size: 12.5, weight: .semibold))
 
-                Text(tr(
-                    "Longer bar = more tokens per $1. Peak multipliers included.",
-                    "条越长，$1 能买到的 token 越多；已计入高峰倍率。"
-                ))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Spacer(minLength: 0)
             }
 
             HStack(spacing: 10) {
-                GoModelSortBar(selection: $sort)
                 SegmentedBar(
-                    items: OpenCodeGoTier.allCases,
-                    label: { $0.displayName },
-                    selection: $tier
+                    items: ModelCatalogSource.allCases,
+                    label: { $0.label },
+                    selection: $source
                 )
+                if source.supportsTierAllowance {
+                    SegmentedBar(
+                        items: OpenCodeGoTier.allCases,
+                        label: { $0.displayName },
+                        selection: $tier
+                    )
+                }
                 Spacer(minLength: 0)
             }
+
+            CatalogSortBar(selection: $sort, cases: sortCases)
         }
+    }
+
+    private var subtitle: String {
+        if source.supportsTierAllowance {
+            return tr(
+                "Longer bar = more tokens per $1. Peak multipliers included.",
+                "条越长，$1 能买到的 token 越多；已计入高峰倍率。"
+            )
+        }
+        return tr(
+            "Longer bar = more tokens per $1. Prices from models.dev, refreshed daily.",
+            "条越长，$1 能买到的 token 越多。价格来自 models.dev，每天刷新。"
+        )
     }
 
     @ViewBuilder
@@ -4530,12 +4750,12 @@ private struct GoModelsPricingPanel: View {
                             if index > 0 {
                                 Divider().opacity(0.5)
                             }
-                            GoModelRow(
+                            CatalogModelRow(
                                 model: model,
                                 sort: sort,
-                                tier: tier,
                                 scaleMin: scaleBounds?.min,
                                 scaleMax: scaleBounds?.max,
+                                showsAllowance: source.supportsTierAllowance,
                                 onShowDetail: { detailModel = $0 }
                             )
                         }
@@ -4551,12 +4771,12 @@ private struct GoModelsPricingPanel: View {
                                 if index > 0 {
                                     Divider().opacity(0.5)
                                 }
-                                GoModelRow(
+                                CatalogModelRow(
                                     model: model,
                                     sort: sort,
-                                    tier: tier,
                                     scaleMin: nil,
                                     scaleMax: nil,
+                                    showsAllowance: source.supportsTierAllowance,
                                     onShowDetail: { detailModel = $0 }
                                 )
                             }
@@ -4582,8 +4802,8 @@ private struct GoModelsPricingPanel: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
             Text(tr(
-                "Decision and embedding models. Different usage shape, so they are not ranked by purchasing power.",
-                "决策与嵌入模型。用量形态不同，不参与购买力排名。"
+                "Decision, embedding, image and speech models. Different usage shape, so they are not ranked by purchasing power.",
+                "决策、嵌入、图像与语音模型。用量形态不同，不参与购买力排名。"
             ))
             .font(.system(size: 10.5))
             .foregroundStyle(.tertiary)
@@ -4591,15 +4811,29 @@ private struct GoModelsPricingPanel: View {
         .padding(.bottom, 6)
     }
 
+    private var isRefreshing: Bool {
+        switch source {
+        case .openCodeGo: return goStore.isRefreshing
+        default: return devStore.isRefreshing
+        }
+    }
+
+    private var errorText: String? {
+        switch source {
+        case .openCodeGo: return goStore.lastError
+        default: return devStore.lastError
+        }
+    }
+
     private var emptyState: some View {
         VStack(spacing: 8) {
             Image(systemName: "chart.bar.doc.horizontal")
                 .font(.system(size: 24))
                 .foregroundStyle(.tertiary)
-            if store.isRefreshing {
+            if isRefreshing {
                 Text(tr("Loading model catalog…", "正在加载模型目录…"))
                     .font(.system(size: 12, weight: .medium))
-            } else if let error = store.lastError {
+            } else if let error = errorText {
                 Text(tr("Could not load model catalog", "无法加载模型目录"))
                     .font(.system(size: 12, weight: .medium))
                 Text(PrivacyDisplay.error(error))
@@ -4608,12 +4842,24 @@ private struct GoModelsPricingPanel: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
                 Button(tr("Retry", "重试")) {
-                    Task { await store.refresh() }
+                    Task {
+                        switch source {
+                        case .openCodeGo: await goStore.refresh()
+                        default: await devStore.refresh()
+                        }
+                    }
                 }
                 .controlSize(.small)
             } else {
                 Text(tr("No model data yet", "暂无模型数据"))
                     .font(.system(size: 12, weight: .medium))
+                Text(tr(
+                    "Prices refresh automatically. Pull again in a moment if this stays empty.",
+                    "价格会自动刷新；如果一直是空的，稍后手动刷新一次。"
+                ))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4622,18 +4868,19 @@ private struct GoModelsPricingPanel: View {
 
 /// 单个模型：两行布局 —— 第一行名称 / 类型 / 倍率角标 / 购买力条 / 购买力数值，
 /// 第二行输入价、输出价、缓存读取价与所选档位月额度。
-private struct GoModelRow: View {
-    let model: OpenCodeGoModel
-    let sort: GoModelSort
-    let tier: OpenCodeGoTier
+private struct CatalogModelRow: View {
+    let model: CatalogRowModel
+    let sort: CatalogSort
     /// 本次渲染的取值区间下界 / 上界，用于 Min-Max 归一化。不画条的行传 nil。
     let scaleMin: Double?
     let scaleMax: Double?
+    /// 是否展示月额度列（只有 OpenCode Go 有）。
+    let showsAllowance: Bool
 
     /// 点击行 / ⓘ 时回调，由面板层统一呈现详情 sheet。
-    let onShowDetail: (OpenCodeGoModel) -> Void
+    let onShowDetail: (CatalogRowModel) -> Void
 
-    private var value: Double? { sort.value(for: model, tier: tier) }
+    private var value: Double? { sort.value(for: model) }
 
     /// 是否画购买力条。只有参与排名的 LLM 才画；decision / embedding
     /// 用途不同、免费模型价格恒为 0，画条都没有可比意义，改为显示参数。
@@ -4691,7 +4938,7 @@ private struct GoModelRow: View {
         if sort == .outputValue, model.outputPrice == 0, model.inputPrice.map({ $0 > 0 }) == true {
             return tr("out free", "输出免费")
         }
-        return GoModelsPriceFormat.compactTokens(value)
+        return CatalogPriceFormat.compactTokens(value)
     }
 
     var body: some View {
@@ -4704,10 +4951,10 @@ private struct GoModelRow: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(drawsBar ? 1 : 2)
                         .truncationMode(.tail)
-                        // 有高峰倍率的模型用黄色标出，扫视时一眼能认出「这行价格会浮动」。
-                        .foregroundStyle(model.hasPeakMultiplier ? Color(red: 0.92, green: 0.30, blue: 0.26) : Color.primary)
+                        // 有高峰倍率的模型用红色标出，扫视时一眼能认出「这行价格会浮动」。
+                        .foregroundStyle(model.hasPeakMultiplier ? peakTint : Color.primary)
 
-                    Text(model.type ?? "—")
+                    Text(model.type)
                         .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5)
@@ -4720,12 +4967,12 @@ private struct GoModelRow: View {
                     if let factor = model.peakFactor {
                         // `↑×N` 表示「高峰时段加价」，是涨价不是优惠，用红色。
                         // 上箭头 + 红色避免被误读成折扣。
-                        Text(verbatim: "↑×\(GoModelsPriceFormat.plain(factor))")
+                        Text(verbatim: "↑×\(CatalogPriceFormat.plain(factor))")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(peakTint)
                             .help(tr(
-                                "Peak hours cost \(GoModelsPriceFormat.plain(factor))× the base price shown here.",
-                                "高峰时段按此处基准价的 \(GoModelsPriceFormat.plain(factor)) 倍计价。"
+                                "Peak hours cost \(CatalogPriceFormat.plain(factor))× the base price shown here.",
+                                "高峰时段按此处基准价的 \(CatalogPriceFormat.plain(factor)) 倍计价。"
                             ))
                     }
                 }
@@ -4762,8 +5009,9 @@ private struct GoModelRow: View {
                 detail(label: tr("out", "输出"), value: model.outputPrice)
                 detail(label: tr("cache", "缓存"), value: model.cacheReadPrice)
                 // 档位已在面板顶部选择，行内只写「quota」，不重复档位名。
-                if tier.monthlyAllowance(model) != nil {
-                    detail(label: tr("quota", "额度"), value: tier.monthlyAllowance(model))
+                // 没有该档位额度的模型不占一列，避免整行都是「额度 —」。
+                if showsAllowance, let allowance = model.monthlyAllowance {
+                    detail(label: tr("quota", "额度"), value: allowance)
                 }
 
                 Spacer(minLength: 12)
@@ -4779,7 +5027,7 @@ private struct GoModelRow: View {
                 .buttonStyle(.plain)
                 .help(tr("Show all details", "查看完整信息"))
 
-                if drawsBar, let context = model.limit?.context {
+                if drawsBar, let context = model.contextLimit {
                     Text(verbatim: "ctx \(StatsFormatter.compactToken(context))")
                         .font(.system(size: 10.5))
                         .monospacedDigit()
@@ -4801,21 +5049,21 @@ private struct GoModelRow: View {
     /// 它们没有有意义的价格刻度，但仍要占住同一列，让所有行的名称组、数值列保持对齐。
     private var modelSpecs: some View {
         HStack(spacing: 14) {
-            if let context = model.limit?.context {
+            if let context = model.contextLimit {
                 spec(icon: "arrow.left.and.right", label: tr("ctx", "上下文"), value: StatsFormatter.compactToken(context))
             }
-            if let output = model.limit?.output {
+            if let output = model.outputLimit {
                 spec(icon: "arrow.up.right", label: tr("out", "最大输出"), value: StatsFormatter.compactToken(output))
             }
             if let factor = model.peakFactor {
                 spec(
                     icon: "clock.badge.exclamationmark",
                     label: tr("peak", "高峰"),
-                    value: "↑×\(GoModelsPriceFormat.plain(factor))",
+                    value: "↑×\(CatalogPriceFormat.plain(factor))",
                     tint: peakTint
                 )
             }
-            if model.limit?.context == nil, model.limit?.output == nil {
+            if model.contextLimit == nil, model.outputLimit == nil {
                 Text(tr("no specs", "无参数"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
@@ -4850,7 +5098,7 @@ private struct GoModelRow: View {
         HStack(spacing: 3) {
             Text(label)
                 .foregroundStyle(.tertiary)
-            Text(GoModelsPriceFormat.value(value, isCurrency: true))
+            Text(CatalogPriceFormat.value(value, isCurrency: true))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
         }
@@ -4860,10 +5108,10 @@ private struct GoModelRow: View {
     private var tooltip: String {
         var parts: [String] = []
         if let canonical = model.canonicalId { parts.append(canonical) }
-        if let context = model.limit?.context { parts.append(tr("context \(context)", "上下文 \(context)")) }
-        if let output = model.limit?.output { parts.append(tr("max output \(output)", "最大输出 \(output)")) }
-        if let multiplier = model.peakMultiplier, multiplier != 1 {
-            parts.append(tr("peak multiplier ×\(GoModelsPriceFormat.plain(multiplier))", "高峰倍率 ×\(GoModelsPriceFormat.plain(multiplier))"))
+        if let context = model.contextLimit { parts.append(tr("context \(context)", "上下文 \(context)")) }
+        if let output = model.outputLimit { parts.append(tr("max output \(output)", "最大输出 \(output)")) }
+        if let factor = model.peakFactor, factor != 1 {
+            parts.append(tr("peak multiplier ×\(CatalogPriceFormat.plain(factor))", "高峰倍率 ×\(CatalogPriceFormat.plain(factor))"))
         }
         // 综合口径是加权结果，悬停时把算式摊开，避免用户把它当成一个真实单价。
         if sort == .blendedValue, drawsBar {
@@ -4874,17 +5122,13 @@ private struct GoModelRow: View {
 }
 
 /// 排序与格式化。拆成纯逻辑便于单测：排序稳定、缺失值一律排在最后。
-enum OpenCodeGoModelRanking {
+enum CatalogRanking {
     /// 全部口径统一按数值降序。购买力降序即「便宜的在最上、最贵的在最下」；
     /// 免费模型的购买力是 `+∞`，自然排到最前。缺失值（无价格 / 无额度）排最后。
-    static func rows(
-        models: [OpenCodeGoModel],
-        sort: GoModelSort,
-        tier: OpenCodeGoTier
-    ) -> [OpenCodeGoModel] {
+    static func rows(models: [CatalogRowModel], sort: CatalogSort) -> [CatalogRowModel] {
         models.sorted { lhs, rhs in
-            let left = sort.value(for: lhs, tier: tier)
-            let right = sort.value(for: rhs, tier: tier)
+            let left = sort.value(for: lhs)
+            let right = sort.value(for: rhs)
             switch (left, right) {
             case let (l?, r?):
                 if l != r { return l > r }
@@ -4902,7 +5146,7 @@ enum OpenCodeGoModelRanking {
 }
 
 /// 价格文案：小额保留 4 位（0.0028），常规去尾零（15 / 4.4 / 0.15），缺失显示 `—`。
-enum GoModelsPriceFormat {
+enum CatalogPriceFormat {
     static func value(_ value: Double?, isCurrency: Bool) -> String {
         guard let value, value.isFinite else { return "—" }
         let text = plain(value)
