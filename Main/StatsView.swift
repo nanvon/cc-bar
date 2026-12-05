@@ -803,6 +803,11 @@ struct StatsView: View {
                 ) {
                     viewMode = .quota
                 }
+            }
+
+            // 定价类视图单独成组：它不属于「用量统计」，数据来自远端公开目录，
+            // 与本地日志和额度周期都无关。
+            sidebarGroup(title: "Pricing", chinese: "定价") {
                 sidebarItem(
                     english: "Go Models",
                     chinese: "Go 模型",

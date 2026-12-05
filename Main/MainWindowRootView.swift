@@ -50,12 +50,17 @@ struct MainWindowRootView: View {
     }
 }
 
-/// 窗口首次出现时把 SwiftUI 内容的宽度重新钉到窗口可用宽度。
+/// 窗口首次出现时做两件事：把尺寸钉到可用宽度（见上），并让窗口在屏幕上居中。
 ///
 /// 背景：`TabView` 的首帧会以子视图的理想宽度布局，再居中显示，导致内容比窗口宽几十 pt，
 /// 左右各溢出一点。侧栏在最左边，所以表现为 `AGENT` / `VIEW` 这类标签左边缺一截。
 /// 一旦窗口尺寸变化就会重算并恢复。这里在 `viewDidMoveToWindow` 后主动改一次
 /// `frame`（再改回去），触发 SwiftUI 重新按当前可用宽度布局。
+///
+/// 居中同理放在这里：SwiftUI `Window` scene 没有「首帧居中」的开关，
+/// `.defaultPosition(.center)` 只对首次创建生效，而窗口 frame 会被上一轮保存的
+/// autosave 值覆盖（用户拖过之后位置就固定在旧坐标）。这里显式按当前屏幕的
+/// `visibleFrame` 算一次中心点，保证每次启动都在屏幕正中。
 private struct WindowContentWidthPinner: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { PinnerView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
@@ -71,12 +76,26 @@ private struct WindowContentWidthPinner: NSViewRepresentable {
             // 改动会触发一次真正的重新布局，避免和首帧计算打架。
             DispatchQueue.main.async { [weak window] in
                 guard let window else { return }
+                Self.center(window)
                 var frame = window.frame
                 frame.size.width += 1
                 window.setFrame(frame, display: false)
                 frame.size.width -= 1
                 window.setFrame(frame, display: true)
             }
+        }
+
+        /// 把窗口移到所在屏幕可见区域的中心。
+        /// 保留当前尺寸；若窗口比可见区域还大，先收到可见区域大小，避免标题栏跑到屏幕外。
+        private static func center(_ window: NSWindow) {
+            guard let screen = window.screen ?? NSScreen.main else { return }
+            let visible = screen.visibleFrame
+            var frame = window.frame
+            frame.size.width = min(frame.width, visible.width)
+            frame.size.height = min(frame.height, visible.height)
+            frame.origin.x = visible.midX - frame.width / 2
+            frame.origin.y = visible.midY - frame.height / 2
+            window.setFrame(frame, display: true)
         }
     }
 }
