@@ -4117,6 +4117,13 @@ private struct GoModelRow: View {
 
     private var value: Double? { sort.value(for: model, tier: tier) }
 
+    /// 是否画购买力条。只有 chat 类 LLM 有可比的性价比；
+    /// decision / embedding 的用途不同（不按对话量消耗），免费模型价格恒为 0，
+    /// 两者画条都没有意义，改为显示参数。
+    private var drawsBar: Bool {
+        model.type == "chat" && !model.isFree
+    }
+
     /// 条形比例，对数刻度。购买力的跨度可达数十倍（$0.0028/M → $20/M），
     /// 线性刻度会让贵模型的条几乎消失，所以按 log 映射。
     /// 免费模型不走这里（它们不画条，改显示参数），所以 `value` 一定是有限值。
@@ -4129,10 +4136,10 @@ private struct GoModelRow: View {
         return min(0.95, max(0.02, normalized))
     }
 
-    /// 购买力数值文案。真免费显示 `free`；输出不单独收费但输入要钱的模型
-    /// 在输出口径下标注 `out free`，避免与「整个模型免费」混淆。
+    /// 右端数值列。画条的行显示购买力（`free` / `out free` / `5M`）；
+    /// 不画条的行（decision / embedding / 免费）没有可比的购买力，显示 `—`。
     private var leadValue: String {
-        guard let value else { return "—" }
+        guard drawsBar, let value else { return "—" }
         if !value.isFinite { return tr("free", "免费") }
         if sort == .outputValue, model.outputPrice == 0, model.inputPrice.map({ $0 > 0 }) == true {
             return tr("out free", "输出免费")
@@ -4176,14 +4183,15 @@ private struct GoModelRow: View {
                 }
                 .frame(width: 210, alignment: .leading)
 
-                // 免费模型没有可比的价格刻度，条形位置改放模型参数；
-                // 其余模型照常按购买力画条，两者共用同一列宽，行与行仍然对齐。
-                if model.isFree {
-                    freeSpecs
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
+                // 只有 chat 类 LLM 才画购买力条；decision / embedding 与免费模型
+                // 没有可比的价格刻度，条形位置改放模型参数。两者共用同一列宽，
+                // 行与行仍然对齐。
+                if drawsBar {
                     ProgressBar(value: ratio, tint: .opencodeAccent, height: 6)
                         .frame(maxWidth: .infinity)
+                } else {
+                    modelSpecs
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 Text(leadValue)
@@ -4217,9 +4225,9 @@ private struct GoModelRow: View {
         .help(tooltip)
     }
 
-    /// 免费模型在条形位置展示的参数。它们没有有意义的价格刻度，
-    /// 但仍要占住同一列，让所有行的名称组、数值列保持对齐。
-    private var freeSpecs: some View {
+    /// 不画条的行（decision / embedding / 免费模型）在条形位置展示的参数。
+    /// 它们没有有意义的价格刻度，但仍要占住同一列，让所有行的名称组、数值列保持对齐。
+    private var modelSpecs: some View {
         HStack(spacing: 12) {
             if let context = model.limit?.context {
                 spec(icon: "arrow.left.and.right", text: StatsFormatter.compactToken(context))
