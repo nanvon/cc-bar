@@ -237,6 +237,11 @@ final class SettingsStore {
         didSet { defaults.set(opencodeGoCredentialPreference.rawValue, forKey: Keys.opencodeGoCredentialPreference) }
     }
 
+    // OpenCode Go 套餐档位：模型价格页按档位展示月额度。API 不返回用户实际档位，只能手选。
+    var opencodeGoTier: OpenCodeGoTier {
+        didSet { defaults.set(opencodeGoTier.rawValue, forKey: Keys.opencodeGoTier) }
+    }
+
     // 兼容现有调用方的语义化入口。
     var showCodex: Bool {
         get { isProviderEnabled(.codex) }
@@ -515,6 +520,8 @@ final class SettingsStore {
         commandCodeCredentialPreference = CommandCodeCredentialPreference(rawValue: ccpRaw) ?? .automatic
         let ogpRaw = defaults.string(forKey: Keys.opencodeGoCredentialPreference) ?? OpenCodeGoCredentialPreference.automatic.rawValue
         opencodeGoCredentialPreference = OpenCodeGoCredentialPreference(rawValue: ogpRaw) ?? .automatic
+        let ogtRaw = defaults.string(forKey: Keys.opencodeGoTier) ?? OpenCodeGoTier.go.rawValue
+        opencodeGoTier = OpenCodeGoTier(rawValue: ogtRaw) ?? .go
         Self.mergeServiceSwitches(providers: &providerDisplaySettings, usage: &usageServiceVisibility)
         saveProviderDisplaySettings()
         saveServiceOrder()
@@ -923,5 +930,6 @@ final class SettingsStore {
         static let floatingFrameH = "ccbar.settings.floatingFrame.h"
         static let commandCodeCredentialPreference = "ccbar.settings.commandCodeCredentialPreference"
         static let opencodeGoCredentialPreference = "ccbar.settings.opencodeGoCredentialPreference"
+        static let opencodeGoTier = "ccbar.settings.opencodeGoTier"
     }
 }

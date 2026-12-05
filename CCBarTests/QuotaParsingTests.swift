@@ -4921,6 +4921,7 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(QuotaCyclePayload.currentVersion, 4)
         XCTAssertEqual(CycleUsageRollupPayload.currentVersion, 4)
         XCTAssertEqual(PricingCatalogCachePayload.currentVersion, 2)
+        // provider 目录是向后兼容的新增字段，不参与版本号，老缓存照常解码。
         XCTAssertEqual(Pricing.fingerprint(knownUsage: []).count, 64)
     }
 

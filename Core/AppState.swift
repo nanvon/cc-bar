@@ -36,6 +36,9 @@ final class MainWindowSessionState {
     var conversationProjectKey: String?
     var projectSort: ProjectListSort
     var settingsCategory: SettingsCategory = .services
+    /// 模型页的数据源与排序口径。切页后保留，方便来回对比不同 provider。
+    var modelsSource: ModelCatalogSource = .openCodeGo
+    var modelsSort: CatalogSort = .blendedValue
     private var projectRankMetric: StatsRankMetric
 
     init() {
