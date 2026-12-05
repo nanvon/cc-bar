@@ -806,15 +806,19 @@ struct StatsView: View {
             }
 
             // 定价类视图单独成组：它不属于「用量统计」，数据来自远端公开目录，
-            // 与本地日志和额度周期都无关。
+            // 与本地日志和额度周期都无关。每个数据源各占一项，直接点套餐名切换，
+            // 不再在页内再放一层 provider 分段控件。
             sidebarGroup(title: "Pricing", chinese: "定价") {
-                sidebarItem(
-                    english: "Models",
-                    chinese: "模型",
-                    icon: "chart.bar.doc.horizontal",
-                    active: viewMode == .models
-                ) {
-                    viewMode = .models
+                ForEach(ModelCatalogSource.allCases) { source in
+                    sidebarItem(
+                        english: source.label,
+                        chinese: source.label,
+                        icon: "chart.bar.doc.horizontal",
+                        active: viewMode == .models && session.modelsSource == source
+                    ) {
+                        session.modelsSource = source
+                        viewMode = .models
+                    }
                 }
             }
 
@@ -3863,18 +3867,18 @@ enum StatsFormatter {
     }
 }
 
-/// 条形图：有高峰倍率时拆成两段。
+/// 购买力条形图。
 ///
-/// 语义 —— 条形总长是该模型每美元的购买力（低谷价口径，与其他模型同坐标）。
-/// - **左段红色**：高峰时段「买不到」的那部分，宽度 = `1 - 1/倍率`（×2 时正好一半）
-/// - **右段橙色**：实际能买到的部分
-///
-/// 红色在左、橙色在右，读起来像是「先被扣掉一截，剩下的才是真实可用」。
-/// 没有倍率的模型整条就是橙色，与其他行视觉连续。
+/// 长度表达「1 美元买到的 token 数」，颜色强化同一件事：
+/// **短条（贵）偏红 → 长条（划算）偏绿**。颜色由这根条自己的归一化值决定，
+/// 不是条内从左到右的渐变，所以同一条永远是同一种色调。
+/// - 有高峰倍率的模型额外拆出一段**深红**，宽度 = `1 - 1/倍率`（×2 正好一半），
+///   表示高峰时段买不到的那部分，固定在最左侧。
+/// - 无高峰倍率的模型整条就是按购买力取的颜色。
 private struct PeakAwareBar: View {
-    /// 总长度（0...1），已按 Min-Max 归一化。
+    /// 总长度（0...1），已按 Min-Max 归一化到 0.05...0.95。
     let value: Double
-    /// 红色段占总长的比例（0...1）。0 表示没有高峰加价，整条橙色。
+    /// 短缺段占总长的比例（0...1）。0 表示没有高峰加价。
     let peakShare: Double
     var height: CGFloat = 6
 
@@ -3884,10 +3888,45 @@ private struct PeakAwareBar: View {
         return max(0, min(1, CGFloat(peakShare)))
     }
 
-    /// 可买到部分：橙色。用固定色而非渐变 —— 渐变在这里会与红段混淆。
-    private static let usableTint = Color(red: 0.98, green: 0.62, blue: 0.16)
-    /// 买不到部分：正红，与橙色对比明显。
-    private static let shortfallTint = Color(red: 0.86, green: 0.18, blue: 0.16)
+    /// 购买力取色：把归一化值（已压缩在 0.05...0.95）还原成 0...1，
+    /// 依次经过 红 → 橙 → 黄 → 绿。用分段线性插值而不是 `LinearGradient`，
+    /// 因为这里要的是「整条一个颜色」，不是条内渐变。
+    private var usableTint: Color {
+        let t = normalizedColourPosition
+        let stops: [(position: Double, rgb: (Double, Double, Double))] = [
+            (0.00, (0.94, 0.35, 0.24)),   // 珊瑚红：同批里最贵
+            (0.45, (0.96, 0.62, 0.20)),   // 橙
+            (0.70, (0.97, 0.85, 0.28)),   // 黄
+            (1.00, (0.34, 0.78, 0.40)),   // 绿：同批里最划算
+        ]
+        guard let upperIndex = stops.firstIndex(where: { t <= $0.position }) else {
+            let last = stops[stops.count - 1].rgb
+            return Color(red: last.0, green: last.1, blue: last.2)
+        }
+        if upperIndex == 0 {
+            let first = stops[0].rgb
+            return Color(red: first.0, green: first.1, blue: first.2)
+        }
+        let lower = stops[upperIndex - 1]
+        let upper = stops[upperIndex]
+        let span = upper.position - lower.position
+        let fraction = span > 0 ? (t - lower.position) / span : 0
+        let r = lower.rgb.0 + (upper.rgb.0 - lower.rgb.0) * fraction
+        let g = lower.rgb.1 + (upper.rgb.1 - lower.rgb.1) * fraction
+        let b = lower.rgb.2 + (upper.rgb.2 - lower.rgb.2) * fraction
+        return Color(red: r, green: g, blue: b)
+    }
+
+    /// 把 0.05...0.95 的条长还原成 0...1 的颜色位置，让最短的条取到红端、
+    /// 最长的条取到绿端，中间按真实差值比例分布。
+    private var normalizedColourPosition: Double {
+        let raw = Double(clampedValue)
+        return min(1, max(0, (raw - 0.05) / 0.90))
+    }
+
+    /// 高峰买不到的部分：暗酒红。刻意比购买力红端更暗、更偏紫，
+    /// 这样「本身很贵」和「高峰被扣掉一半」在同一行里也能一眼分开。
+    private static let shortfallTint = Color(red: 0.55, green: 0.06, blue: 0.16)
 
     var body: some View {
         GeometryReader { proxy in
@@ -3904,9 +3943,9 @@ private struct PeakAwareBar: View {
                             .fill(Self.shortfallTint)
                             .frame(width: shortfallWidth)
                     }
-                    // 右段：实际可买到的部分。
+                    // 右段：实际可买到的部分，按购买力上色。
                     Rectangle()
-                        .fill(Self.usableTint)
+                        .fill(usableTint)
                         .frame(width: max(0, totalWidth - shortfallWidth))
                 }
                 .clipShape(Capsule())
@@ -4523,8 +4562,8 @@ private struct ModelsTopBarDetail: View {
             if let fetchedAt {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     Text(verbatim: tr(
-                        "\(modelCount) models · \(CatalogRelativeTime.age(from: fetchedAt, now: context.date)) ago",
-                        "\(modelCount) 个模型 · \(CatalogRelativeTime.age(from: fetchedAt, now: context.date)) 前更新"
+                        "\(source.label) · \(modelCount) models · \(CatalogRelativeTime.age(from: fetchedAt, now: context.date)) ago",
+                        "\(source.label) · \(modelCount) 个模型 · \(CatalogRelativeTime.age(from: fetchedAt, now: context.date)) 前更新"
                     ))
                     .foregroundStyle(.secondary)
                 }
@@ -4689,11 +4728,22 @@ private struct ModelsPricingPanel: View {
     }
 
     private var header: some View {
-        // 三行布局：标题 / 数据源 + 档位 / 排序。窄窗口下也不会把控件挤出边界。
+        // 两行布局：标题 / 档位 + 排序。数据源由侧栏 Pricing 组切换，
+        // 窄窗口下也不会把控件挤出边界。
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(tr("Models & pricing", "模型与价格"))
                     .font(.system(size: 12.5, weight: .semibold))
+
+                Text(source.label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.secondary.opacity(0.14))
+                    )
 
                 Text(subtitle)
                     .font(.system(size: 11))
@@ -4705,11 +4755,7 @@ private struct ModelsPricingPanel: View {
             }
 
             HStack(spacing: 10) {
-                SegmentedBar(
-                    items: ModelCatalogSource.allCases,
-                    label: { $0.label },
-                    selection: $source
-                )
+                CatalogSortBar(selection: $sort, cases: sortCases)
                 if source.supportsTierAllowance {
                     SegmentedBar(
                         items: OpenCodeGoTier.allCases,
@@ -4719,8 +4765,6 @@ private struct ModelsPricingPanel: View {
                 }
                 Spacer(minLength: 0)
             }
-
-            CatalogSortBar(selection: $sort, cases: sortCases)
         }
     }
 
