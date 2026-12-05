@@ -62,6 +62,9 @@ nonisolated struct PricingSourceState: Sendable, Codable {
     var etag: String?
     var fetchedAt: Date?
     var failedAt: Date?
+    /// 429 退避截止时间。与 `failedAt` 分开：普通失败可被用户手动重试，
+    /// 429 是服务端限流，任何入口都不得绕过（见 `AGENTS.md`）。
+    var backoffUntil: Date?
     var standardRates: [String: ModelPrice] = [:]
     /// Fast 价格采用 last-known 合并语义：上游移除已下线型号时仍保留历史日志计价能力。
     var codexFastRates: [String: ModelPrice] = [:]
@@ -78,6 +81,7 @@ nonisolated struct PricingSourceState: Sendable, Codable {
         etag = try container.decodeIfPresent(String.self, forKey: .etag)
         fetchedAt = try container.decodeIfPresent(Date.self, forKey: .fetchedAt)
         failedAt = try container.decodeIfPresent(Date.self, forKey: .failedAt)
+        backoffUntil = try container.decodeIfPresent(Date.self, forKey: .backoffUntil)
         standardRates = try container.decodeIfPresent([String: ModelPrice].self, forKey: .standardRates) ?? [:]
         codexFastRates = try container.decodeIfPresent([String: ModelPrice].self, forKey: .codexFastRates) ?? [:]
         claudeFastRates = try container.decodeIfPresent([String: ModelPrice].self, forKey: .claudeFastRates) ?? [:]
@@ -90,6 +94,7 @@ nonisolated struct PricingSourceState: Sendable, Codable {
         etag: String? = nil,
         fetchedAt: Date? = nil,
         failedAt: Date? = nil,
+        backoffUntil: Date? = nil,
         standardRates: [String: ModelPrice] = [:],
         codexFastRates: [String: ModelPrice] = [:],
         claudeFastRates: [String: ModelPrice] = [:],
@@ -98,6 +103,7 @@ nonisolated struct PricingSourceState: Sendable, Codable {
         self.etag = etag
         self.fetchedAt = fetchedAt
         self.failedAt = failedAt
+        self.backoffUntil = backoffUntil
         self.standardRates = standardRates
         self.codexFastRates = codexFastRates
         self.claudeFastRates = claudeFastRates

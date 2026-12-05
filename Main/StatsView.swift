@@ -4302,7 +4302,16 @@ enum CatalogSort: String, CaseIterable, Identifiable {
             return Self.purchasingPower(unitPrice: blended)
         case .outputValue:
             if row.isFree { return .infinity }
-            let price = row.outputPrice.flatMap { $0 > 0 ? $0 : nil } ?? row.inputPrice
+            // 只有「输出价明确为 0」才回退按输入价算：比如 decision / embedding 模型
+            // 不单独收输出费。输出价缺失（nil）代表**未标注**，此时算不出输出购买力，
+            // 返回 nil 让该行不参与排名——否则会凭空造出一个「输出每美元能买多少」，
+            // 与同一行显示的 `out —` 自相矛盾。
+            let price: Double?
+            switch Self.sanitized(row.outputPrice) {
+            case .some(0): price = row.inputPrice
+            case .some(let value): price = value
+            case .none: price = nil
+            }
             return Self.purchasingPower(unitPrice: Self.sanitized(price))
         case .inputValue:
             if row.isFree { return .infinity }

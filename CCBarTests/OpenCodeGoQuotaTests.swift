@@ -471,6 +471,23 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         XCTAssertEqual(power, 1_000_000 / 0.042, accuracy: 1)
     }
 
+    /// 输出价**缺失**（未标注）时不能回退按输入价算：否则同一行会一边显示
+    /// `out —`、一边给出「输出每美元 1M token」，两个数字互相矛盾。
+    /// 只有输出价明确为 0（不单独收输出费）才回退。
+    func testOutputPowerIsUnrankedWhenOutputPriceIsMissing() {
+        let missingOutput = Self.catalogRow(input: 1, output: nil)
+        XCTAssertNil(CatalogSort.outputValue.value(for: missingOutput),
+                     "未标注输出价时不应凭空给出输出购买力")
+
+        let zeroOutput = Self.catalogRow(input: 1, output: 0)
+        let power = CatalogSort.outputValue.value(for: zeroOutput)
+        XCTAssertEqual(power, 1_000_000, "输出价明确为 0 时按输入价回退")
+
+        let quoted = Self.catalogRow(input: 1, output: 4)
+        XCTAssertEqual(CatalogSort.outputValue.value(for: quoted), 250_000,
+                       "有输出报价时用自己的价格")
+    }
+
     // MARK: - models.dev 展示目录
 
     /// 目录与计价共用同一次解码：`api.json` 里只切出白名单 provider，
@@ -601,7 +618,21 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         var fetchedAt: Date
     }
 
+    /// 只关心价格的目录行测试替身。
+    private static func catalogRow(input: Double?, output: Double?) -> CatalogRowModel {
+        CatalogRowModel(
+            id: "test", rawID: "test", displayName: "Test", type: "chat",
+            canonicalId: nil, inputPrice: input, outputPrice: output,
+            cacheReadPrice: nil, peakFactor: nil, peakHoursShare: 0,
+            contextLimit: nil, outputLimit: nil, family: nil, knowledge: nil,
+            releaseDate: nil, lastUpdated: nil, description: nil,
+            openWeights: nil, featured: nil, monthlyAllowance: nil
+        )
+    }
+
     // MARK: - Helpers
+
+
 
     private func usage(        rolling: [String: Any]? = nil,
         weekly: [String: Any]? = nil,

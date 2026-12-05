@@ -154,16 +154,18 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
     ///
     /// - Parameters:
     ///   - ignoresETag: 目录为空时传 true。空目录配 304 会一直补不上展示数据。
-    ///   - respectsFailureCooldown: 自动触发（切 provider、升级补拉）传 true，
-    ///     遵守 429 / 失败退避；用户点「刷新」按钮传 false，允许手动重试。
+    ///   - isManual: 用户点「刷新 / 重试」传 true，自动触发（切 provider、升级补拉）传 false。
+    ///     手动刷新不受普通失败冷却限制，但**仍然遵守 429 退避**——这与
+    ///     `QuotaRefreshGate` 的既有语义一致，也是 `AGENTS.md` 的硬要求。
     func forceRefreshModelsDevCatalog(
         ignoresETag: Bool = false,
-        respectsFailureCooldown: Bool = true
+        isManual: Bool = false
     ) async -> Bool {
         #if DEBUG
         if testOverridesStorage.withLock({ $0.networkDisabled }) { return false }
         #endif
-        if respectsFailureCooldown, isModelsDevInCooldown() { return false }
+        if isModelsDevRateLimited() { return false }
+        if !isManual, isModelsDevInFailureCooldown() { return false }
         while !beginRefresh() {
             await waitForRefreshCompletion()
         }
@@ -178,8 +180,17 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
         return succeeded
     }
 
-    /// models.dev 源是否仍在失败冷却期内。
-    private func isModelsDevInCooldown(now: Date = Date()) -> Bool {
+    /// 是否处于 429 退避期内。任何入口都必须检查。
+    private func isModelsDevRateLimited(now: Date = Date()) -> Bool {
+        state.withLock { catalog in
+            let source = (catalog.pending ?? catalog.active).modelsDev
+            guard let backoffUntil = source.backoffUntil else { return false }
+            return backoffUntil > now
+        }
+    }
+
+    /// 普通失败冷却（非 429）。自动刷新遵守，手动刷新可越过。
+    private func isModelsDevInFailureCooldown(now: Date = Date()) -> Bool {
         state.withLock { catalog in
             let source = (catalog.pending ?? catalog.active).modelsDev
             guard let failedAt = source.failedAt else { return false }
@@ -339,6 +350,7 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
                 source.update(&payload) {
                     $0.fetchedAt = now
                     $0.failedAt = nil
+                    $0.backoffUntil = nil
                 }
             }
             persist()
@@ -377,6 +389,7 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
                         $0.etag = newEtag
                         $0.fetchedAt = now
                         $0.failedAt = nil
+                        $0.backoffUntil = nil
                     }
                 }
                 persist()
@@ -395,8 +408,20 @@ nonisolated final class PricingCatalogStore: @unchecked Sendable {
             }
 
         case .failure(let err):
+            // 页面切走会让 `.task` 被取消，`URLSession` 把取消报成 transport 失败。
+            // 这不是网络故障，记进 `failedAt` 会让下一次进页面被 30 分钟冷却挡住，
+            // 表现成「刚打开就报错、再打开就转圈」。只记日志，不动退避状态。
+            if Task.isCancelled {
+                AppLog.info(.pricing, "fetch cancelled, keeping cache: \(url.lastPathComponent)")
+                return false
+            }
             mutatePending { payload in
-                source.update(&payload) { $0.failedAt = now }
+                source.update(&payload) {
+                    $0.failedAt = now
+                    if case .http(429) = err {
+                        $0.backoffUntil = now.addingTimeInterval(self.failureRetryInterval)
+                    }
+                }
             }
             persist()
             AppLog.warn(.pricing, "fetch failed, kept old cache: \(url.lastPathComponent) \(Redact.error(err))")
@@ -492,6 +517,11 @@ final class ModelsCatalogStore {
            Date().timeIntervalSince(fetchedAt) < 24 * 3600 {
             return
         }
+        // 防重入：快速切换 provider 会连续触发 `.task`，没有标记时可能并发进入，
+        // 把同一个 models.dev 请求发多次。底层 store 自己有 `refreshRunning` 锁，
+        // 这里再挡一次，避免在等待期间重复排队。
+        isRefreshing = true
+        defer { isRefreshing = false }
         await PricingCatalogStore.shared.refreshIfNeededAndWait()
         reloadFromSnapshot()
     }
@@ -521,7 +551,7 @@ final class ModelsCatalogStore {
 
         _ = await PricingCatalogStore.shared.forceRefreshModelsDevCatalog(
             ignoresETag: catalogs.isEmpty,
-            respectsFailureCooldown: false
+            isManual: true
         )
         reloadFromSnapshot()
     }
