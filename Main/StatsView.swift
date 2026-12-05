@@ -3862,10 +3862,14 @@ private extension Decimal {
 // `OpenCodeGoModelsStore` 持有：5 小时自动刷新 + 手动刷新，失败保留旧数据。
 // 本页与本地用量、额度周期都无关，所以不走概览 / 额度共用的画布，而是整页 + 内部滚动。
 
-/// 排序口径。条形长度与右侧数值始终取同一个口径，避免两套刻度。
-private enum GoModelSort: String, CaseIterable, Identifiable {
-    case output
-    case input
+/// 排序口径。全部按「性价比」降序：1 美元能买到的量与价格成反比，所以便宜的在最上、最贵的在最下。
+/// 条形长度与右侧数值始终取同一口径，避免两套刻度。
+enum GoModelSort: String, CaseIterable, Identifiable {
+    /// 1 美元能买到的 output token 数（最常用口径，默认）。
+    case outputValue
+    /// 1 美元能买到的 input token 数。
+    case inputValue
+    /// 1 美元的月额度占比：所选档位的月额度（月额度越高，同样的钱在订阅里更耐用）。
     case allowance
 
     var id: String { rawValue }
@@ -3873,18 +3877,37 @@ private enum GoModelSort: String, CaseIterable, Identifiable {
     @MainActor
     var label: String {
         switch self {
-        case .output: return tr("Output $/M", "输出价")
-        case .input: return tr("Input $/M", "输入价")
+        case .outputValue: return tr("Output $/1", "输出购买力")
+        case .inputValue: return tr("Input $/1", "输入购买力")
         case .allowance: return tr("Monthly", "月额度")
         }
     }
 
+    /// 排序与条形用的数值。购买力 = 1M / 有效单价（已计入高峰倍率）。
+    /// - 单价为 0 且输入输出都免费 → `+∞`（真·免费，排最上）
+    /// - output 价为 0 但 input 要钱（decision / embedding 常见）→ 退回按 input 价算，
+    ///   否则会把「输出不单独收费」误读成「完全免费」
+    /// - 未标注价格 → nil
     func value(for model: OpenCodeGoModel, tier: OpenCodeGoTier) -> Double? {
         switch self {
-        case .output: return model.outputPrice
-        case .input: return model.inputPrice
-        case .allowance: return tier.monthlyAllowance(model)
+        case .outputValue:
+            if model.isFree { return .infinity }
+            let price = model.effectiveOutputPrice.flatMap { $0 > 0 ? $0 : nil }
+                ?? model.effectiveInputPrice
+            return Self.purchasingPower(unitPrice: price)
+        case .inputValue:
+            if model.isFree { return .infinity }
+            return Self.purchasingPower(unitPrice: model.effectiveInputPrice)
+        case .allowance:
+            return tier.monthlyAllowance(model)
         }
+    }
+
+    /// 1 美元能买到的 token 数。`nil` = 未标注价格；`+∞` = 免费。
+    private static func purchasingPower(unitPrice: Double?) -> Double? {
+        guard let unitPrice, unitPrice.isFinite, unitPrice >= 0 else { return nil }
+        if unitPrice == 0 { return .infinity }
+        return 1_000_000 / unitPrice
     }
 }
 
@@ -3938,7 +3961,7 @@ private struct GoModelsTopBarDetail: View {
 /// Go 模型页页面容器：首次进入按需拉取，可见期间每 5 小时刷新一次。
 private struct GoModelsView: View {
     private let store = OpenCodeGoModelsStore.shared
-    @State private var sort: GoModelSort = .output
+    @State private var sort: GoModelSort = .outputValue
 
     /// 档位是用户偏好，直接读写设置（跨启动保留），不再本地存一份 @State 去同步。
     private var tier: Binding<OpenCodeGoTier> {
@@ -3973,8 +3996,12 @@ private struct GoModelsPricingPanel: View {
     let store: OpenCodeGoModelsStore
     @Binding var sort: GoModelSort
     @Binding var tier: OpenCodeGoTier
+    /// 是否显示免费模型。默认关闭：它们的价格都是 0，信息量低，
+    /// 开着会把付费模型的性价比对比（页面的主要用途）挤出屏幕。
+    @State private var showsFree = false
 
-    private var rows: [OpenCodeGoModel] {
+    /// 排序后再按「是否显示免费」过滤；排序基于全部模型，保证刻度不因过滤而变。
+    private var allRows: [OpenCodeGoModel] {
         OpenCodeGoModelRanking.rows(
             models: store.models,
             sort: sort,
@@ -3982,9 +4009,17 @@ private struct GoModelsPricingPanel: View {
         )
     }
 
-    /// 条形图的满宽基准：取当前口径下的最大值；全为 0 / 缺失时回落 1，避免除零。
+    private var rows: [OpenCodeGoModel] {
+        showsFree ? allRows : allRows.filter { !$0.isFree }
+    }
+
+    /// 条形图的满宽基准：取当前口径下的**有限**最大值。
+    /// 免费模型的购买力是 `+∞`（单价 0），若参与取最大值会把其他条全压成 0，
+    /// 所以基准只取有限值；免费模型自己单独画固定长度。
     private var scaleMax: Double {
-        max(rows.compactMap { sort.value(for: $0, tier: tier) }.max() ?? 0, 0)
+        let finite = allRows.compactMap { sort.value(for: $0, tier: tier) }
+            .filter { $0.isFinite && $0 > 0 }
+        return finite.max() ?? 0
     }
 
     var body: some View {
@@ -4004,8 +4039,8 @@ private struct GoModelsPricingPanel: View {
                 .font(.system(size: 12.5, weight: .semibold))
 
             Text(tr(
-                "Per million tokens, from the public model catalog.",
-                "每百万 token 单价，取自公开模型目录。"
+                "Longer bar = more tokens per $1. Peak multipliers included.",
+                "条越长，$1 能买到的 token 越多；已计入高峰倍率。"
             ))
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
@@ -4013,6 +4048,16 @@ private struct GoModelsPricingPanel: View {
             .truncationMode(.tail)
 
             Spacer(minLength: 8)
+
+            // 免费模型默认隐藏：它们只在购买力口径有意义（条固定 60%），
+            // 在价格 / 额度口径下信息量低，会挤掉付费模型的对比空间。
+            Toggle(tr("Free", "免费"), isOn: $showsFree)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .help(tr(
+                    "Show models that cost nothing.",
+                    "显示不收费的模型。"
+                ))
 
             SegmentedBar(items: GoModelSort.allCases, label: { $0.label }, selection: $sort)
             SegmentedBar(
@@ -4042,9 +4087,12 @@ private struct GoModelsPricingPanel: View {
                         )
                     }
                 }
+                // 右侧留出滚动条宽度：否则悬浮滚动条会压在价格列上。
+                .padding(.trailing, 10)
             }
             // 内层滚动，不与页面级 ScrollView 嵌套：本页是整页布局，不套画布滚动。
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .scrollIndicators(.visible)
         }
     }
 
@@ -4077,7 +4125,7 @@ private struct GoModelsPricingPanel: View {
     }
 }
 
-/// 单个模型：两行布局 —— 第一行名称 / 类型 / 条形 / 当前口径数值，
+/// 单个模型：两行布局 —— 第一行名称 / 类型 / 倍率角标 / 购买力条 / 购买力数值，
 /// 第二行输入价、输出价、缓存读取价与所选档位月额度。
 private struct GoModelRow: View {
     let model: OpenCodeGoModel
@@ -4085,45 +4133,69 @@ private struct GoModelRow: View {
     let tier: OpenCodeGoTier
     let scaleMax: Double
 
-    /// 条形比例；缺失或全为 0 时按 0 处理（免费模型显示空条）。
+    private var value: Double? { sort.value(for: model, tier: tier) }
+
+    /// 条形比例，对数刻度。购买力的跨度可达数十倍（免费 → $20/M），
+    /// 线性刻度会让贵模型的条几乎消失，所以按 log 映射。
+    /// 真免费（输入输出都 0）固定画 60%，与有价模型明显区分，
+    /// 又不会让一排满条把真正有信息量的部分挤出屏幕。
     private var ratio: Double {
-        guard let value = sort.value(for: model, tier: tier), value > 0, scaleMax > 0 else { return 0 }
-        return min(1, value / scaleMax)
+        guard let value else { return 0 }
+        if !value.isFinite { return 0.6 }
+        guard value > 0, scaleMax > 0 else { return 0 }
+        let floor: Double = 1                    // 1 token/$ 以下统一画最短
+        let top = max(scaleMax, floor * 10)
+        let clamped = max(value, floor)
+        let normalized = (log10(clamped) - log10(floor)) / (log10(top) - log10(floor))
+        return min(0.95, max(0.02, normalized))
     }
 
+    /// 购买力数值文案。真免费显示 `free`；输出不单独收费但输入要钱的模型
+    /// 在输出口径下标注 `out free`，避免与「整个模型免费」混淆。
     private var leadValue: String {
-        GoModelsPriceFormat.value(sort.value(for: model, tier: tier), isCurrency: true)
+        guard let value else { return "—" }
+        if !value.isFinite { return tr("free", "免费") }
+        if sort == .outputValue, model.outputPrice == 0, model.inputPrice.map({ $0 > 0 }) == true {
+            return tr("out free", "输出免费")
+        }
+        return GoModelsPriceFormat.compactTokens(value)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 10) {
-                Text(model.displayName)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(width: 200, alignment: .leading)
-                    .layoutPriority(1)
+                // 名称组固定宽度：名字 + 类型徽标 + ×N 角标全在这里面，
+                // 这样条形图的起点在每一行都对齐（不随名字长度或倍率角标漂移）。
+                HStack(spacing: 5) {
+                    Text(model.displayName)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        // 有高峰倍率的模型用黄色标出，扫视时一眼能认出「这行价格会浮动」。
+                        .foregroundStyle(model.hasPeakMultiplier ? Color.yellow : Color.primary)
 
-                Text(model.type ?? "—")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(Color.secondary.opacity(0.14))
-                    )
+                    Text(model.type ?? "—")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(Color.secondary.opacity(0.14))
+                        )
 
-                if let multiplier = model.peakMultiplier, multiplier != 1 {
-                    Text(verbatim: "×\(GoModelsPriceFormat.plain(multiplier))")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.orange)
-                        .help(tr(
-                            "Peak-hour multiplier applies to this model's price.",
-                            "该模型在高峰时段按此倍数计价。"
-                        ))
+                    if let multiplier = model.peakMultiplier, model.hasPeakMultiplier {
+                        // `×N` 紧跟在模型名后，与名称同色（黄），不单独占额外宽度。
+                        Text(verbatim: "×\(GoModelsPriceFormat.plain(multiplier))")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.yellow)
+                            .help(tr(
+                                "Peak-hour multiplier applies to this model's price.",
+                                "该模型在高峰时段按此倍数计价。"
+                            ))
+                    }
                 }
+                .frame(width: 210, alignment: .leading)
 
                 ProgressBar(value: ratio, tint: .opencodeAccent, height: 6)
                     .frame(maxWidth: .infinity)
@@ -4131,7 +4203,7 @@ private struct GoModelRow: View {
                 Text(leadValue)
                     .font(.system(size: 12, weight: .semibold))
                     .monospacedDigit()
-                    .frame(width: 68, alignment: .trailing)
+                    .frame(width: 74, alignment: .trailing)
             }
 
             // 第二行的四个价格 + 右端 ctx。用单行 HStack + 固定的行内间距；
@@ -4185,7 +4257,9 @@ private struct GoModelRow: View {
 }
 
 /// 排序与格式化。拆成纯逻辑便于单测：排序稳定、缺失值一律排在最后。
-private enum OpenCodeGoModelRanking {
+enum OpenCodeGoModelRanking {
+    /// 全部口径统一按数值降序。购买力降序即「便宜的在最上、最贵的在最下」；
+    /// 免费模型的购买力是 `+∞`，自然排到最前。缺失值（无价格 / 无额度）排最后。
     static func rows(
         models: [OpenCodeGoModel],
         sort: GoModelSort,
@@ -4204,18 +4278,33 @@ private enum OpenCodeGoModelRanking {
             case (nil, nil):
                 break
             }
-            // 同价按名称，保证每次渲染顺序稳定。
+            // 同值按名称，保证每次渲染顺序稳定。
             return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
         }
     }
 }
 
 /// 价格文案：小额保留 4 位（0.0028），常规去尾零（15 / 4.4 / 0.15），缺失显示 `—`。
-private enum GoModelsPriceFormat {
+enum GoModelsPriceFormat {
     static func value(_ value: Double?, isCurrency: Bool) -> String {
         guard let value, value.isFinite else { return "—" }
         let text = plain(value)
         return isCurrency ? "$\(text)" : text
+    }
+
+    /// 大数用 k / M 表示，与统计页 token 文案一致；小于 1k 保留整数。
+    static func compactTokens(_ value: Double) -> String {
+        if value >= 1_000_000 { return trimmed(value / 1_000_000) + "M" }
+        if value >= 1_000 { return trimmed(value / 1_000) + "k" }
+        if value >= 10 { return String(Int(value.rounded())) }
+        return trimmed(value)
+    }
+
+    private static func trimmed(_ value: Double) -> String {
+        var text = String(format: "%.1f", value)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text
     }
 
     static func plain(_ value: Double) -> String {

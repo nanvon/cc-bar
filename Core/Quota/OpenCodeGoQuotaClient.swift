@@ -230,6 +230,32 @@ nonisolated struct OpenCodeGoModel: Codable, Identifiable, Sendable, Equatable {
     var peakMultiplier: Double? {
         cost?.multipliers?.compactMap(\.factor).max()
     }
+
+    var hasPeakMultiplier: Bool {
+        guard let peakMultiplier else { return false }
+        return peakMultiplier != 1
+    }
+
+    /// 是否免费：输入与输出单价都明确为 0（不是缺失）。
+    var isFree: Bool {
+        inputPrice == 0 && outputPrice == 0
+    }
+
+    /// 计入高峰倍率后的有效单价：非高峰价 × 最大倍率。
+    /// 用于「购买力」排序与条形长度，让 `×2` 的模型按实际可能付的钱参与比较。
+    var effectiveInputPrice: Double? {
+        Self.scaled(inputPrice, by: peakMultiplier)
+    }
+
+    var effectiveOutputPrice: Double? {
+        Self.scaled(outputPrice, by: peakMultiplier)
+    }
+
+    private static func scaled(_ price: Double?, by multiplier: Double?) -> Double? {
+        guard let price, price.isFinite, price >= 0 else { return nil }
+        guard let multiplier, multiplier.isFinite, multiplier > 0 else { return price }
+        return price * multiplier
+    }
 }
 
 /// OpenCode Go 的套餐档位。API 不返回用户实际属于哪档，只能由用户手选。

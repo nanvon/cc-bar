@@ -293,6 +293,59 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         XCTAssertEqual(OpenCodeGoModelsStore.refreshInterval, 5 * 3600)
     }
 
+    // MARK: - 购买力（含高峰倍率）
+
+    func testEffectivePricesApplyPeakMultiplier() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        let deepseek = try XCTUnwrap(models.first { $0.id == "deepseek-v4.1-flash" })
+
+        // 基础价 0.15 / 0.6，×2 后 0.3 / 1.2。
+        XCTAssertEqual(deepseek.effectiveInputPrice, 0.3)
+        XCTAssertEqual(deepseek.effectiveOutputPrice, 1.2)
+        XCTAssertTrue(deepseek.hasPeakMultiplier)
+
+        // 无倍率的模型有效价等于基础价。
+        let jev = try XCTUnwrap(models.first { $0.id == "jev-1.14" })
+        XCTAssertEqual(jev.effectiveInputPrice, 0.042)
+        XCTAssertFalse(jev.hasPeakMultiplier)
+    }
+
+    func testIsFreeRequiresBothPricesZero() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+
+        // iceman 输入输出都为 0 → 免费。
+        XCTAssertTrue(try XCTUnwrap(models.first { $0.id == "iceman-contributor-free" }).isFree)
+
+        // jev 输入 0.042、输出 0 → 不是免费（输出不单独收费，但输入要钱）。
+        XCTAssertFalse(try XCTUnwrap(models.first { $0.id == "jev-1.14" }).isFree)
+
+        // deepseek 两者都非 0 → 不是免费。
+        XCTAssertFalse(try XCTUnwrap(models.first { $0.id == "deepseek-v4.1-flash" }).isFree)
+    }
+
+    func testPurchasingPowerSortsCheapestFirst() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        let sorted = OpenCodeGoModelRanking.rows(models: models, sort: .outputValue, tier: .go)
+
+        // 输出口径：iceman 完全免费（+∞）最前；deepseek 有效输出价 $1.2/M 最贵，排最后。
+        XCTAssertEqual(sorted.first?.id, "iceman-contributor-free")
+        XCTAssertEqual(sorted.last?.id, "deepseek-v4.1-flash")
+    }
+
+    func testPurchasingPowerFallsBackToInputWhenOutputIsZero() throws {
+        let result = OpenCodeGoModelsClient.parse(data: Data(modelsFixture.utf8))
+        let models = try XCTUnwrap(try? result.get())
+        let jev = try XCTUnwrap(models.first { $0.id == "jev-1.14" })
+
+        // 输出价 0 时按输入价 0.042 计算购买力，而不是当成免费。
+        let power = try XCTUnwrap(GoModelSort.outputValue.value(for: jev, tier: .go))
+        XCTAssertTrue(power.isFinite, "输出不单独收费时不应返回 +∞")
+        XCTAssertEqual(power, 1_000_000 / 0.042, accuracy: 1)
+    }
+
     // MARK: - Helpers
 
     private func usage(        rolling: [String: Any]? = nil,
