@@ -160,9 +160,55 @@ nonisolated struct OpenCodeGoModel: Codable, Identifiable, Sendable, Equatable {
             let output: Output?
         }
 
-        /// 时段倍率（如东八区工作日高峰 ×2）。`when` 结构复杂且只用于标注，不解析。
+        /// 时段倍率。`when` 用声明式条件描述生效时段（星期几 + UTC 小时区间），
+        /// 结构如下，`any` / `all` 可嵌套：
+        ///
+        ///     { "utc_days": { "in": ["mon", ...] },
+        ///       "any": [ { "all": [ {"utc_hours": {"gte": "01:00"}},
+        ///                           {"utc_hours": {"lt": "04:00"}} ] }, ... ] }
+        ///
+        /// 完整解析见 `OpenCodeGoMultiplierSchedule`；这里保留原始结构，
+        /// 保证将来出现新的条件键时也不至于整条解析失败。
         struct Multiplier: Codable, Sendable, Equatable {
             let factor: Double?
+            let when: When?
+
+            struct When: Codable, Sendable, Equatable {
+                let utcDays: DayCondition?
+                let any: [Clause]?
+                let all: [Clause]?
+
+                private enum CodingKeys: String, CodingKey {
+                    case utcDays = "utc_days"
+                    case any
+                    case all
+                }
+            }
+
+            /// 一个条件节点：既可能是叶子（`utc_days` / `utc_hours`），
+            /// 也可能是 `any` / `all` 的嵌套组合。
+            struct Clause: Codable, Sendable, Equatable {
+                let utcDays: DayCondition?
+                let utcHours: HourCondition?
+                let any: [Clause]?
+                let all: [Clause]?
+
+                private enum CodingKeys: String, CodingKey {
+                    case utcDays = "utc_days"
+                    case utcHours = "utc_hours"
+                    case any
+                    case all
+                }
+            }
+
+            struct DayCondition: Codable, Sendable, Equatable {
+                let `in`: [String]?
+            }
+
+            struct HourCondition: Codable, Sendable, Equatable {
+                let gte: String?
+                let lt: String?
+            }
         }
 
         let text: Text?
@@ -205,6 +251,13 @@ nonisolated struct OpenCodeGoModel: Codable, Identifiable, Sendable, Equatable {
     let limit: Limit?
     let cost: Cost?
     let go: Go?
+    /// 以下为详情面板用的描述性字段，全部可选。
+    let family: String?
+    let knowledge: String?
+    let releaseDate: String?
+    let lastUpdated: String?
+    let description: String?
+    let openWeights: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -214,6 +267,12 @@ nonisolated struct OpenCodeGoModel: Codable, Identifiable, Sendable, Equatable {
         case limit
         case cost
         case go
+        case family
+        case knowledge
+        case releaseDate = "release_date"
+        case lastUpdated = "last_updated"
+        case description
+        case openWeights = "open_weights"
     }
 
     /// 界面展示名；`name` 缺失时退回 `id`。
@@ -248,20 +307,182 @@ nonisolated struct OpenCodeGoModel: Codable, Identifiable, Sendable, Equatable {
         type == "chat"
     }
 
-    /// 计入高峰倍率后的有效单价：非高峰价 × 最大倍率。
-    /// 用于「购买力」排序与条形长度，让 `×2` 的模型按实际可能付的钱参与比较。
+    /// 基准单价。API 返回的是**低谷价**，倍率是加价（例：DeepSeek 高峰 ×2）。
+    /// 页面排序与条形默认都用这个基准价，保证视觉上与其他模型同口径。
     var effectiveInputPrice: Double? {
-        Self.scaled(inputPrice, by: peakMultiplier)
+        Self.sanitized(inputPrice)
     }
 
     var effectiveOutputPrice: Double? {
-        Self.scaled(outputPrice, by: peakMultiplier)
+        Self.sanitized(outputPrice)
     }
 
-    private static func scaled(_ price: Double?, by multiplier: Double?) -> Double? {
+    private static func sanitized(_ price: Double?) -> Double? {
         guard let price, price.isFinite, price >= 0 else { return nil }
-        guard let multiplier, multiplier.isFinite, multiplier > 0 else { return price }
-        return price * multiplier
+        return price
+    }
+
+    /// 所有倍率规则算出的「按周平均加价倍数」。
+    ///
+    /// 通用算法：把一周切成 7×24 个小时槽，逐槽判断命中哪条规则，
+    /// 取该槽的倍率，最后按槽数加权平均。这样：
+    /// - ×3 / ×5 / 任意 factor 都自动处理（不写死 2）
+    /// - 多条规则（不同时段不同倍率）也能正确叠加
+    /// - 未来出现新的 `when` 键时，无法识别的条件按「不命中」处理，不至于崩
+    ///
+    /// 无倍率规则时返回 1（不加价）。忽略节假日：API 没有节假日数据，
+    /// 工作日高峰占比会略微高估，对排序影响可忽略。
+    var averageMultiplier: Double {
+        OpenCodeGoMultiplierSchedule.averageMultiplier(for: cost?.multipliers)
+    }
+
+    /// 高峰时段的周占比（0...1），用于条形图分段着色。
+    var peakHoursShare: Double {
+        OpenCodeGoMultiplierSchedule.peakShare(for: cost?.multipliers)
+    }
+
+    /// 高峰时段的最大倍率，用于行内角标（如 `↑×2`）。
+    var peakFactor: Double? {
+        OpenCodeGoMultiplierSchedule.maxFactor(for: cost?.multipliers)
+    }
+}
+
+/// 把 `cost.multipliers` 的声明式时段条件换算成可用的统计量。
+///
+/// 设计目标是**不写死任何具体倍率或时段**：无论服务端将来给 ×3、×5，还是换成
+/// 另一批星期 / 小时区间，只要条件仍是「星期集合 × 小时区间」这种形态，
+/// 这里的算法就直接适用，cc-bar 不需要跟着改。
+///
+/// 做法是把一周离散成 `7 × 24 = 168` 个小时槽，逐槽求命中规则里的最大倍率，
+/// 再做加权统计。一年只有 168 个槽，计算量可以忽略，也不必推导解析式。
+nonisolated enum OpenCodeGoMultiplierSchedule {
+    static let slotsPerWeek = 7 * 24
+
+    /// 一周槽位的倍率表，索引 0 = 周一 00:00 UTC，依次递进。
+    static func weeklyFactors(_ multipliers: [OpenCodeGoModel.Cost.Multiplier]?) -> [Double] {
+        guard let multipliers, !multipliers.isEmpty else {
+            return Array(repeating: 1, count: slotsPerWeek)
+        }
+        return (0..<slotsPerWeek).map { index in
+            let weekday = index / 24      // 0 = 周一
+            let hour = index % 24
+            // 同一槽命中多条规则时取最大倍率：加价按最不利的那条算，
+            // 与「可能最贵」的直觉一致，也不会因为规则重叠而低估。
+            return multipliers
+                .filter { matches($0.when, weekday: weekday, hour: hour) }
+                .compactMap(\.factor)
+                .filter { $0.isFinite && $0 > 0 }
+                .max() ?? 1
+        }
+    }
+
+    /// 按周平均的加价倍数。无规则或全天等价时返回 1。
+    static func averageMultiplier(for multipliers: [OpenCodeGoModel.Cost.Multiplier]?) -> Double {
+        let factors = weeklyFactors(multipliers)
+        guard factors.contains(where: { $0 != 1 }) else { return 1 }
+        return factors.reduce(0, +) / Double(slotsPerWeek)
+    }
+
+    /// 存在加价的时段占整周的比例（0...1）。用于条形图分段着色。
+    static func peakShare(for multipliers: [OpenCodeGoModel.Cost.Multiplier]?) -> Double {
+        let factors = weeklyFactors(multipliers)
+        let peakSlots = factors.filter { $0 != 1 }.count
+        return Double(peakSlots) / Double(slotsPerWeek)
+    }
+
+    /// 规则里的最大倍率，用于角标。无规则时为 nil。
+    static func maxFactor(for multipliers: [OpenCodeGoModel.Cost.Multiplier]?) -> Double? {
+        guard let multipliers, !multipliers.isEmpty else { return nil }
+        let factors = multipliers.compactMap(\.factor).filter { $0.isFinite && $0 > 0 }
+        guard let max = factors.max(), max != 1 else { return nil }
+        return max
+    }
+
+    // MARK: - 条件匹配
+
+    /// `weekday` 0 = 周一 … 6 = 周日；`hour` 取 0...23（UTC）。
+    private static func matches(
+        _ when: OpenCodeGoModel.Cost.Multiplier.When?,
+        weekday: Int,
+        hour: Int
+    ) -> Bool {
+        guard let when else { return false }
+
+        if let days = when.utcDays, !matches(days: days, weekday: weekday) { return false }
+
+        let hasTimeClause = when.any != nil || when.all != nil
+        if !hasTimeClause {
+            // 只给了星期条件（如「周末」），整天命中。
+            return true
+        }
+        if let any = when.any, !any.isEmpty {
+            guard any.contains(where: { matches(clause: $0, weekday: weekday, hour: hour) }) else {
+                return false
+            }
+        }
+        if let all = when.all, !all.isEmpty {
+            guard all.allSatisfy({ matches(clause: $0, weekday: weekday, hour: hour) }) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func matches(
+        clause: OpenCodeGoModel.Cost.Multiplier.Clause,
+        weekday: Int,
+        hour: Int
+    ) -> Bool {
+        if let days = clause.utcDays, !matches(days: days, weekday: weekday) { return false }
+        if let hours = clause.utcHours, !matches(hours: hours, hour: hour) { return false }
+
+        if let any = clause.any, !any.isEmpty {
+            guard any.contains(where: { matches(clause: $0, weekday: weekday, hour: hour) }) else {
+                return false
+            }
+        }
+        if let all = clause.all, !all.isEmpty {
+            guard all.allSatisfy({ matches(clause: $0, weekday: weekday, hour: hour) }) else {
+                return false
+            }
+        }
+        // 叶子节点既无 days 也无 hours 且无子句时视为不命中，避免空对象误配整周。
+        let isLeaf = clause.utcDays == nil && clause.utcHours == nil
+            && clause.any == nil && clause.all == nil
+        return !isLeaf
+    }
+
+    private static func matches(days: OpenCodeGoModel.Cost.Multiplier.DayCondition, weekday: Int) -> Bool {
+        guard let list = days.in, !list.isEmpty else { return true }
+        let names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        guard weekday >= 0, weekday < names.count else { return false }
+        return list.contains { $0.lowercased() == names[weekday] }
+    }
+
+    /// 小时条件按半开区间 `[gte, lt)` 判断。支持跨午夜（如 `gte: "22:00", lt: "06:00"`）。
+    private static func matches(hours: OpenCodeGoModel.Cost.Multiplier.HourCondition, hour: Int) -> Bool {
+        let gte = parseHour(hours.gte)
+        let lt = parseHour(hours.lt)
+        switch (gte, lt) {
+        case let (start?, end?):
+            return start <= end
+                ? (hour >= start && hour < end)
+                : (hour >= start || hour < end)
+        case let (start?, nil):
+            return hour >= start
+        case let (nil, end?):
+            return hour < end
+        case (nil, nil):
+            return true
+        }
+    }
+
+    /// `"01:00"` → 1。只取整点，忽略分钟（API 目前都是整点边界）。
+    private static func parseHour(_ raw: String?) -> Int? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let head = raw.split(separator: ":").first.map(String.init) ?? raw
+        guard let value = Int(head), (0...24).contains(value) else { return nil }
+        return value == 24 ? 24 : value
     }
 }
 
@@ -425,7 +646,9 @@ final class OpenCodeGoModelsStore {
 nonisolated enum OpenCodeGoModelsCache {
     private static let fileName = "opencode-go-models.json"
     private static let bundleDirectory = "CCBar"
-    private static let currentVersion = 1
+    /// v2：`Multiplier` 增加 `when` 条件树。v1 缓存只存了 `factor`，
+    /// 缺 `when` 就没法算高峰占比，必须作废重拉（判断见 `load`）。
+    private static let currentVersion = 2
 
     private struct Payload: Codable {
         var version: Int

@@ -3863,6 +3863,285 @@ enum StatsFormatter {
     }
 }
 
+/// 条形图组件：底条用基准色，高峰时段占比那一段叠红色。
+///
+/// 视觉语义 —— 条形总长是「这个模型每美元的购买力」（按低谷价算，与其他模型同口径）；
+/// 右侧一段红表示「这部分在高峰时段会被加价吃掉」。加价越狠、高峰越长，红段越宽，
+/// 一眼就能看出「这个模型的实际可用量打折多少」，不需要读文字。
+private struct PeakAwareBar: View {
+    /// 总长度（0...1），已按 Min-Max 归一化。
+    let value: Double
+    /// 红段占总长的比例（0...1）。0 表示没有高峰加价，不画红段。
+    let peakShare: Double
+    let baseTint: Color
+    let peakTint: Color
+    var height: CGFloat = 6
+
+    private var clampedValue: CGFloat { max(0, min(1, CGFloat(value))) }
+    private var clampedShare: CGFloat {
+        guard peakShare > 0, clampedValue > 0 else { return 0 }
+        return max(0, min(1, CGFloat(peakShare)))
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let totalWidth = proxy.size.width * clampedValue
+            let peakWidth = totalWidth * clampedShare
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.18))
+
+                HStack(spacing: 0) {
+                    // 基准段：按低谷价的购买力。
+                    Rectangle()
+                        .fill(baseTint)
+                        .frame(width: max(0, totalWidth - peakWidth))
+                    // 高峰段：被加价吃掉的部分。
+                    if peakWidth > 0 {
+                        Rectangle()
+                            .fill(peakTint)
+                            .frame(width: peakWidth)
+                    }
+                }
+                .clipShape(Capsule())
+                .animation(.easeOut(duration: 0.25), value: clampedValue)
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+/// 模型详情面板：点击行后弹出，把该模型抓到的全部字段按「价格 / 高峰 / 能力 / 身份」
+/// 四组排版展示。列表行只放得下最关键的几个数字，这里是完整信息。
+private struct GoModelDetailSheet: View {
+    let model: OpenCodeGoModel
+    let sort: GoModelSort
+    let tier: OpenCodeGoTier
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    pricingSection
+                    if model.peakFactor != nil {
+                        peakSection
+                    }
+                    limitsSection
+                    if !capabilityRows.isEmpty {
+                        capabilitySection
+                    }
+                    identitySection
+                }
+                .padding(18)
+            }
+        }
+        .frame(width: 460, height: 520)
+        .background(.regularMaterial)
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.displayName)
+                    .font(.system(size: 15, weight: .semibold))
+                HStack(spacing: 6) {
+                    Text(model.type ?? "—")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(Color.secondary.opacity(0.14))
+                        )
+                    if let factor = model.peakFactor {
+                        Text(verbatim: "↑×\(GoModelsPriceFormat.plain(factor))")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(peakTint)
+                    }
+                }
+            }
+            Spacer()
+            Button(tr("Done", "完成")) { dismiss() }
+                .keyboardShortcut(.defaultAction)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+    }
+
+    // MARK: Sections
+
+    private var pricingSection: some View {
+        section(tr("Pricing (per 1M tokens)", "价格（每百万 token）")) {
+            VStack(spacing: 6) {
+                row(tr("Input", "输入"), price(model.inputPrice))
+                row(tr("Output", "输出"), price(model.outputPrice))
+                row(tr("Cache read", "缓存读取"), price(model.cacheReadPrice))
+                Divider().padding(.vertical, 2)
+                row(
+                    tr("Blended (75:25)", "综合（75:25）"),
+                    price(GoModelSort.blendedUnitPrice(model)),
+                    emphasized: true
+                )
+                row(
+                    tr("Purchasing power", "每 $1 可得"),
+                    model.isFree
+                        ? tr("free", "免费")
+                        : GoModelsPriceFormat.compactTokens(
+                            GoModelSort.blendedValue.value(for: model, tier: tier) ?? 0
+                        ) + " tokens",
+                    emphasized: true
+                )
+                row(
+                    tr("\(tier.displayName) monthly quota", "\(tier.displayName) 月额度"),
+                    tier.monthlyAllowance(model).map { "$\(GoModelsPriceFormat.plain($0))" } ?? "—"
+                )
+            }
+        }
+    }
+
+    private var peakSection: some View {
+        section(tr("Peak hours", "高峰时段")) {
+            VStack(spacing: 6) {
+                row(
+                    tr("Peak multiplier", "高峰倍率"),
+                    model.peakFactor.map { "↑×\(GoModelsPriceFormat.plain($0))" } ?? "—",
+                    tint: peakTint
+                )
+                row(
+                    tr("Hours per week", "每周高峰时长"),
+                    String(format: "%.1f h (%.1f%%)",
+                           model.peakHoursShare * 168,
+                           model.peakHoursShare * 100)
+                )
+                row(
+                    tr("Weekly average multiplier", "周平均倍率"),
+                    String(format: "%.4f×", model.averageMultiplier)
+                )
+                Text(tr(
+                    "Base prices above are off-peak. During peak hours the same usage costs the multiplier times more, which is why part of the bar is red.",
+                    "上面的价格是低谷价。高峰时段同样的用量按倍率计价，所以条形上有一段标红。"
+                ))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var limitsSection: some View {
+        section(tr("Limits", "限制")) {
+            VStack(spacing: 6) {
+                row(
+                    tr("Context window", "上下文窗口"),
+                    model.limit?.context.map { StatsFormatter.compactToken($0) + " (\($0))" } ?? "—"
+                )
+                row(
+                    tr("Max output", "最大输出"),
+                    model.limit?.output.map { StatsFormatter.compactToken($0) + " (\($0))" } ?? "—"
+                )
+            }
+        }
+    }
+
+    /// 能力 / 模态信息。字段缺失的条目不显示，避免一整列 `—`。
+    private var capabilityRows: [(String, String)] {
+        var rows: [(String, String)] = []
+        if let context = model.limit?.context { _ = context }
+        if let family = model.family, !family.isEmpty {
+            rows.append((tr("Family", "系列"), family))
+        }
+        if let knowledge = model.knowledge, !knowledge.isEmpty {
+            rows.append((tr("Knowledge cutoff", "知识截止"), knowledge))
+        }
+        if let released = model.releaseDate, !released.isEmpty {
+            rows.append((tr("Released", "发布日期"), released))
+        }
+        if let updated = model.lastUpdated, !updated.isEmpty {
+            rows.append((tr("Last updated", "最后更新"), updated))
+        }
+        return rows
+    }
+
+    private var capabilitySection: some View {
+        section(tr("Model info", "模型信息")) {
+            VStack(spacing: 6) {
+                ForEach(capabilityRows, id: \.0) { pair in
+                    row(pair.0, pair.1)
+                }
+            }
+        }
+    }
+
+    private var identitySection: some View {
+        section(tr("Identity", "标识")) {
+            VStack(spacing: 6) {
+                row(tr("Model ID", "模型 ID"), model.id, mono: true)
+                if let canonical = model.canonicalId {
+                    row(tr("Canonical ID", "规范 ID"), canonical, mono: true)
+                }
+                if let featured = model.go?.featured {
+                    row(tr("Featured", "推荐"), featured ? tr("Yes", "是") : tr("No", "否"))
+                }
+            }
+        }
+    }
+
+    // MARK: Building blocks
+
+    private func section<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .kerning(0.4)
+                .foregroundStyle(.tertiary)
+            content()
+        }
+    }
+
+    private func row(
+        _ label: String,
+        _ value: String,
+        emphasized: Bool = false,
+        tint: Color? = nil,
+        mono: Bool = false
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: mono ? 11 : 11.5, weight: emphasized ? .semibold : .regular,
+                              design: mono ? .monospaced : .default))
+                .foregroundStyle(tint ?? (emphasized ? Color.primary : Color.primary.opacity(0.85)))
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+                .lineLimit(2)
+                .truncationMode(.middle)
+        }
+    }
+
+    private func price(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return "$\(GoModelsPriceFormat.plain(value))"
+    }
+
+    private var peakTint: Color {
+        Color(red: 0.85, green: 0.20, blue: 0.18)
+    }
+}
+
 // MARK: - Decimal helper
 
 private extension Decimal {
@@ -4144,6 +4423,9 @@ private struct GoModelsPricingPanel: View {
     @Binding var sort: GoModelSort
     @Binding var tier: OpenCodeGoTier
 
+    /// 详情面板的当前模型。用 item 形式，nil 即关闭。
+    @State private var detailModel: OpenCodeGoModel?
+
     /// 参与排名的 LLM。只包含有可比性价比的 chat 模型。
     private var chatRows: [OpenCodeGoModel] {
         OpenCodeGoModelRanking.rows(
@@ -4181,6 +4463,9 @@ private struct GoModelsPricingPanel: View {
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .ccPanel(cornerRadius: 12)
+        .sheet(item: $detailModel) { model in
+            GoModelDetailSheet(model: model, sort: sort, tier: tier)
+        }
     }
 
     private var header: some View {
@@ -4232,7 +4517,8 @@ private struct GoModelsPricingPanel: View {
                                 sort: sort,
                                 tier: tier,
                                 scaleMin: scaleBounds?.min,
-                                scaleMax: scaleBounds?.max
+                                scaleMax: scaleBounds?.max,
+                                onShowDetail: { detailModel = $0 }
                             )
                         }
                     }
@@ -4252,7 +4538,8 @@ private struct GoModelsPricingPanel: View {
                                     sort: sort,
                                     tier: tier,
                                     scaleMin: nil,
-                                    scaleMax: nil
+                                    scaleMax: nil,
+                                    onShowDetail: { detailModel = $0 }
                                 )
                             }
                         }
@@ -4325,6 +4612,9 @@ private struct GoModelRow: View {
     let scaleMin: Double?
     let scaleMax: Double?
 
+    /// 点击行 / ⓘ 时回调，由面板层统一呈现详情 sheet。
+    let onShowDetail: (OpenCodeGoModel) -> Void
+
     private var value: Double? { sort.value(for: model, tier: tier) }
 
     /// 是否画购买力条。只有参与排名的 LLM 才画；decision / embedding
@@ -4333,32 +4623,6 @@ private struct GoModelRow: View {
         model.isRankedLLM && !model.isFree
     }
 
-    /// 条形颜色：与条长共用同一个归一化坐标。
-    /// 归一化值 1（最长 = 最划算）为绿，0.5 为黄，0（最短 = 最贵）为红。
-    /// 因为和长度是同一套刻度，长条必然偏绿、短条必然偏红，不会互相矛盾。
-    private var barTint: Color {
-        let t = min(1, max(0, ratio))
-        // t=0 → 红, t=0.5 → 黄, t=1 → 绿
-        if t <= 0.5 {
-            let k = t / 0.5
-            return Color(
-                red: 0.85 + (0.95 - 0.85) * k,
-                green: 0.25 + (0.75 - 0.25) * k,
-                blue: 0.20 + (0.20 - 0.20) * k
-            )
-        }
-        let k = (t - 0.5) / 0.5
-        return Color(
-            red: 0.95 + (0.20 - 0.95) * k,
-            green: 0.75 + (0.78 - 0.75) * k,
-            blue: 0.20 + (0.35 - 0.20) * k
-        )
-    }
-
-    /// 条形比例，按**排名百分位**映射：列表最上（最划算）满条，最下（最贵）最短。
-    ///
-    /// 为什么不用购买力绝对值：该页的购买力跨度可达数十倍（$0.0028/M → $20/M），
-    /// 线性映射会让绝大多数模型挤在最短处、几乎看不出差别；对数映射又会把
     /// 条形比例：动态 Min-Max 线性归一化。
     ///
     /// 每次渲染前取当前这批 chat 模型在该口径下的最小 / 最大值，把
@@ -4384,6 +4648,42 @@ private struct GoModelRow: View {
         return min(0.95, max(0.05, normalized * 0.90 + 0.05))
     }
 
+    /// 高峰时段在条形图上占的比例。
+    ///
+    /// 语义：这条购买力在高峰时段会被「加价倍数」吃掉一部分，所以条形右端
+    /// 那一段用红色标出，表示「这段时间你实际能买到的更少」。
+    /// 计算：`1 - 1/平均倍数` —— 平均加价 1.2083 → 高档段占 17.2%。
+    /// 用平均值而非峰值，是因为条形本身画的是全时段综合购买力。
+    private var peakSegmentShare: Double {
+        let avg = model.averageMultiplier
+        guard avg.isFinite, avg > 1 else { return 0 }
+        return min(0.9, max(0, 1 - 1 / avg))
+    }
+
+    /// 基准色：按归一化比例做绿 → 黄 → 红渐变（长条 = 划算 = 绿）。
+    private var baseTint: Color {
+        let t = min(1, max(0, ratio))
+        if t <= 0.5 {
+            let k = t / 0.5
+            return Color(
+                red: 0.85 + (0.95 - 0.85) * k,
+                green: 0.25 + (0.75 - 0.25) * k,
+                blue: 0.20 + (0.20 - 0.20) * k
+            )
+        }
+        let k = (t - 0.5) / 0.5
+        return Color(
+            red: 0.95 + (0.20 - 0.95) * k,
+            green: 0.75 + (0.78 - 0.75) * k,
+            blue: 0.20 + (0.35 - 0.20) * k
+        )
+    }
+
+    /// 高峰段颜色：红色，与 `baseTint` 的绿 / 黄明显区分，表示「这部分被加价吃掉」。
+    private var peakTint: Color {
+        Color(red: 0.85, green: 0.20, blue: 0.18)
+    }
+
     /// 右端数值列。画条的行显示购买力（`free` / `out free` / `5M`）；
     /// 不画条的行（decision / embedding / 免费）没有可比的购买力，显示 `—`。
     private var leadValue: String {
@@ -4406,7 +4706,7 @@ private struct GoModelRow: View {
                         .lineLimit(drawsBar ? 1 : 2)
                         .truncationMode(.tail)
                         // 有高峰倍率的模型用黄色标出，扫视时一眼能认出「这行价格会浮动」。
-                        .foregroundStyle(model.hasPeakMultiplier ? Color.yellow : Color.primary)
+                        .foregroundStyle(model.hasPeakMultiplier ? Color(red: 0.92, green: 0.30, blue: 0.26) : Color.primary)
 
                     Text(model.type ?? "—")
                         .font(.system(size: 9.5, weight: .medium))
@@ -4418,14 +4718,15 @@ private struct GoModelRow: View {
                                 .fill(Color.secondary.opacity(0.14))
                         )
 
-                    if let multiplier = model.peakMultiplier, model.hasPeakMultiplier {
-                        // `×N` 紧跟在模型名后，与名称同色（黄），不单独占额外宽度。
-                        Text(verbatim: "×\(GoModelsPriceFormat.plain(multiplier))")
+                    if let factor = model.peakFactor {
+                        // `↑×N` 表示「高峰时段加价」，是涨价不是优惠，用红色。
+                        // 上箭头 + 红色避免被误读成折扣。
+                        Text(verbatim: "↑×\(GoModelsPriceFormat.plain(factor))")
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.yellow)
+                            .foregroundStyle(peakTint)
                             .help(tr(
-                                "Peak-hour multiplier applies to this model's price.",
-                                "该模型在高峰时段按此倍数计价。"
+                                "Peak hours cost \(GoModelsPriceFormat.plain(factor))× the base price shown here.",
+                                "高峰时段按此处基准价的 \(GoModelsPriceFormat.plain(factor)) 倍计价。"
                             ))
                     }
                 }
@@ -4437,8 +4738,14 @@ private struct GoModelRow: View {
                 // 没有可比的价格刻度，条形位置改放模型参数。两者共用同一列宽，
                 // 行与行仍然对齐。
                 if drawsBar {
-                    ProgressBar(value: ratio, tint: barTint, height: 6)
-                        .frame(maxWidth: .infinity)
+                    PeakAwareBar(
+                        value: ratio,
+                        peakShare: peakSegmentShare,
+                        baseTint: baseTint,
+                        peakTint: peakTint,
+                        height: 6
+                    )
+                    .frame(maxWidth: .infinity)
                 } else {
                     modelSpecs
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -4464,6 +4771,17 @@ private struct GoModelRow: View {
 
                 Spacer(minLength: 12)
 
+                // 明确的详情入口：只靠点击整行太隐蔽，这里给一个图标按钮。
+                Button {
+                    onShowDetail(model)
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help(tr("Show all details", "查看完整信息"))
+
                 if drawsBar, let context = model.limit?.context {
                     Text(verbatim: "ctx \(StatsFormatter.compactToken(context))")
                         .font(.system(size: 10.5))
@@ -4475,6 +4793,10 @@ private struct GoModelRow: View {
             .lineLimit(1)
         }
         .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        // 整行可点，方便鼠标随手点；`ⓘ` 按钮给明确入口。
+        // sheet 由面板层统一持有 —— 挂在 LazyVStack 子行上会被滚动复用弄丢。
+        .onTapGesture { onShowDetail(model) }
         .help(tooltip)
     }
 
@@ -4488,8 +4810,13 @@ private struct GoModelRow: View {
             if let output = model.limit?.output {
                 spec(icon: "arrow.up.right", label: tr("out", "最大输出"), value: StatsFormatter.compactToken(output))
             }
-            if let peak = model.peakMultiplier, model.hasPeakMultiplier {
-                spec(icon: "clock.badge.exclamationmark", label: tr("peak", "高峰"), value: "×\(GoModelsPriceFormat.plain(peak))")
+            if let factor = model.peakFactor {
+                spec(
+                    icon: "clock.badge.exclamationmark",
+                    label: tr("peak", "高峰"),
+                    value: "↑×\(GoModelsPriceFormat.plain(factor))",
+                    tint: peakTint
+                )
             }
             if model.limit?.context == nil, model.limit?.output == nil {
                 Text(tr("no specs", "无参数"))
@@ -4503,16 +4830,17 @@ private struct GoModelRow: View {
     }
 
     /// 带标签的参数项：图标 + 文字标签 + 数值。标签让「1.05M」不至于脱离语义。
-    private func spec(icon: String, label: String, value: String) -> some View {
+    /// `tint` 只在需要警示时传入（比如高峰加价用红色），其余保持中性灰。
+    private func spec(icon: String, label: String, value: String, tint: Color? = nil) -> some View {
         HStack(spacing: 4) {
             Image(systemName: icon)
                 .font(.system(size: 9))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(tint ?? Color.secondary)
             Text(label)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(tint ?? Color.secondary)
             Text(value)
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(tint ?? Color.primary.opacity(0.75))
         }
         .font(.system(size: 10.5))
         .lineLimit(1)
