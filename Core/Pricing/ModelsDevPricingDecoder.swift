@@ -10,6 +10,10 @@ nonisolated enum ModelsDevPricingDecoder {
     /// 同名模型跨官方 provider 出现时，保持这个显式优先级；不要使用 Set 遍历顺序。
     nonisolated private static let allowedProviders = ["anthropic", "openai", "deepseek"]
 
+    /// 「模型」页要展示的 provider，顺序即页内切换顺序。
+    /// 只保留这几个：全量 327 个 provider 解码后体积过大，而页面只需要订阅服务对应的官方目录。
+    nonisolated static let catalogProviderIDs = ["anthropic", "openai", "google", "commandcode"]
+
     nonisolated private struct Candidate {
         let key: String
         let providerPriority: Int
@@ -67,8 +71,79 @@ nonisolated enum ModelsDevPricingDecoder {
         return DecodedPricingRates(
             standard: standard,
             codexFast: codexFast,
-            claudeFast: claudeFast
+            claudeFast: claudeFast,
+            providerCatalogs: parseCatalogs(root)
         )
+    }
+
+    /// 从同一份 `api.json` 里顺带切出展示目录，不额外请求、不额外解码。
+    /// 单条脏数据跳过；`status == "deprecated"` 的已下线模型不进目录，避免拿历史价和新模型一起排名。
+    nonisolated private static func parseCatalogs(_ root: [String: Any]) -> [String: ProviderCatalog] {
+        var catalogs: [String: ProviderCatalog] = [:]
+        for providerID in catalogProviderIDs {
+            guard let providerEntry = root[providerID] as? [String: Any],
+                  let models = providerEntry["models"] as? [String: Any]
+            else { continue }
+
+            let parsed: [CatalogModel] = models.compactMap { modelId, value in
+                guard let entry = value as? [String: Any] else { return nil }
+                if let status = entry["status"] as? String, status == "deprecated" { return nil }
+
+                let cost = entry["cost"] as? [String: Any]
+                let limit = entry["limit"] as? [String: Any]
+                let modalities = entry["modalities"] as? [String: Any]
+                let outputs = modalities?["output"] as? [String] ?? []
+                let declaredType = entry["type"] as? String
+
+                return CatalogModel(
+                    id: modelId,
+                    name: nonEmpty(entry["name"] as? String) ?? modelId,
+                    type: normalizedType(declared: declaredType, outputs: outputs),
+                    inputPrice: number(cost?["input"]),
+                    outputPrice: number(cost?["output"]),
+                    cacheReadPrice: number(cost?["cache_read"]),
+                    contextLimit: integer(limit?["context"]),
+                    outputLimit: integer(limit?["output"]),
+                    family: nonEmpty(entry["family"] as? String),
+                    knowledge: nonEmpty(entry["knowledge"] as? String),
+                    releaseDate: nonEmpty(entry["release_date"] as? String),
+                    lastUpdated: nonEmpty(entry["last_updated"] as? String),
+                    description: nonEmpty(entry["description"] as? String),
+                    openWeights: entry["open_weights"] as? Bool
+                )
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+
+            guard !parsed.isEmpty else { continue }
+            let name = nonEmpty(providerEntry["name"] as? String) ?? providerID
+            catalogs[providerID] = ProviderCatalog(providerID: providerID, name: name, models: parsed)
+        }
+        return catalogs
+    }
+
+    /// models.dev 的 `type` 只标注非对话模型；没有 `type` 且有文本输出的一律视为 chat。
+    nonisolated private static func normalizedType(declared: String?, outputs: [String]) -> String {
+        if let declared, !declared.isEmpty { return declared }
+        return outputs.contains("text") ? "chat" : "other"
+    }
+
+    nonisolated private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    nonisolated private static func number(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber, number.doubleValue.isFinite else { return nil }
+        return number.doubleValue
+    }
+
+    nonisolated private static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, number.doubleValue.isFinite, number.doubleValue > 0 else {
+            return nil
+        }
+        return number.intValue
     }
 
     private static func resolve(_ candidates: [Candidate]) -> [String: ModelPrice] {
