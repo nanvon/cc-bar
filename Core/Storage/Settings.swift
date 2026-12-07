@@ -98,11 +98,35 @@ enum MenuBarWindowChoice: String, CaseIterable, Identifiable {
 struct ProviderDisplaySettings: Sendable, Codable, Equatable {
     var enabled: Bool
     var menuBar: Bool
+    var popover: Bool
     var floatingHUD: Bool
+
+    init(enabled: Bool, menuBar: Bool, popover: Bool = true, floatingHUD: Bool) {
+        self.enabled = enabled
+        self.menuBar = menuBar
+        self.popover = popover
+        self.floatingHUD = floatingHUD
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case menuBar
+        case popover
+        case floatingHUD
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try container.decode(Bool.self, forKey: .enabled)
+        menuBar = try container.decode(Bool.self, forKey: .menuBar)
+        popover = try container.decodeIfPresent(Bool.self, forKey: .popover) ?? true
+        floatingHUD = try container.decode(Bool.self, forKey: .floatingHUD)
+    }
 
     static let enabledByDefault = ProviderDisplaySettings(
         enabled: true,
         menuBar: true,
+        popover: true,
         floatingHUD: true
     )
 
@@ -110,20 +134,19 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
     /// 才会进入远端刷新链路，避免未配置的机器产生后台失败状态。
     /// Antigravity 默认开启（云端凭据直连，无本地进程依赖）。
     ///
-    /// Command Code 与 OpenCode Go 的 `menuBar` / `floatingHUD` 刻意留 true，与 Cursor 的三项全 false 不同：
-    /// 子开关只在 `enabled` 为真时才生效（见 `effectiveMenuBarVisibility` /
-    /// `effectiveFloatingVisibility`），所以关闭状态下两者行为完全一致；差别在用户后来打开
-    /// 总开关的那一刻——Command Code 直接出现在菜单栏和悬浮窗，Cursor 还要再开两个子开关。
-    /// 这是有意的：Cursor 默认不替用户决定菜单栏和悬浮窗展示位。
-    /// 改这两个值会改变已装机用户开启 Provider 后的首屏，不要当成笔误「对齐」掉。
+    /// Command Code 与 OpenCode Go 的 `menuBar` / `floatingHUD` 刻意留 true，与 Cursor 不同：
+    /// 子开关只在 `enabled` 为真时才生效（见 `effectiveMenuBarVisibility` / `effectivePopoverVisibility` /
+    /// `effectiveFloatingVisibility`），所以关闭状态下三者行为完全一致；差别在用户后来打开
+    /// 总开关的那一刻——Command Code 直接出现在菜单栏、弹出面板和悬浮窗，Cursor 的 `popover` 默认留 true（打开总开关即能在弹出面板看到），但 `menuBar` / `floatingHUD` 留 false，不替用户决定菜单栏和悬浮窗展示位。
+    /// 改这几个默认值会改变已装机用户开启 Provider 后的首屏，不要当成笔误「对齐」掉。
     static func defaults(for app: QuotaApp) -> ProviderDisplaySettings {
         switch app {
         case .codex, .claude, .antigravity:
             enabledByDefault
         case .cursor:
-            ProviderDisplaySettings(enabled: false, menuBar: false, floatingHUD: false)
+            ProviderDisplaySettings(enabled: false, menuBar: false, popover: true, floatingHUD: false)
         case .commandCode, .opencodeGo:
-            ProviderDisplaySettings(enabled: false, menuBar: true, floatingHUD: true)
+            ProviderDisplaySettings(enabled: false, menuBar: true, popover: true, floatingHUD: true)
         }
     }
 }
@@ -197,12 +220,20 @@ final class SettingsStore {
 
     private let defaults: UserDefaults
 
-    // 主 Provider 的全局 / 菜单栏 / 悬浮窗显示配置。
-    // 统一按 QuotaApp 索引，新增 Provider 时不再扩三组平行字段。
+    // 主 Provider 的全局 / 菜单栏 / 弹出面板 / 悬浮窗显示配置。
+    // 统一按 QuotaApp 索引，新增 Provider 时不再扩平行字段。
     var providerDisplaySettings: [QuotaApp: ProviderDisplaySettings] {
         didSet {
             saveProviderDisplaySettings()
-            if QuotaApp.allCases.contains(where: { oldValue[$0]?.enabled != providerDisplaySettings[$0]?.enabled }) {
+            if QuotaApp.allCases.contains(where: {
+                Self.isQuotaActive(
+                    oldValue[$0, default: .defaults(for: $0)],
+                    floatingEnabled: floatingEnabled
+                ) != Self.isQuotaActive(
+                    providerDisplaySettings[$0, default: .defaults(for: $0)],
+                    floatingEnabled: floatingEnabled
+                )
+            }) {
                 quotaAlertRuntimeVersion &+= 1
             }
         }
@@ -267,7 +298,20 @@ final class SettingsStore {
     var menuBarWindow: MenuBarWindowChoice { didSet { defaults.set(menuBarWindow.rawValue, forKey: Keys.menuBarWindow) } }
 
     // 悬浮窗
-    var floatingEnabled: Bool { didSet { defaults.set(floatingEnabled, forKey: Keys.floatingEnabled) } }
+    var floatingEnabled: Bool {
+        didSet {
+            defaults.set(floatingEnabled, forKey: Keys.floatingEnabled)
+            if oldValue != floatingEnabled,
+               QuotaApp.allCases.contains(where: {
+                   let display = providerDisplaySettings[$0, default: .defaults(for: $0)]
+                   return Self.isQuotaActive(display, floatingEnabled: oldValue)
+                       != Self.isQuotaActive(display, floatingEnabled: floatingEnabled)
+               })
+            {
+                quotaAlertRuntimeVersion &+= 1
+            }
+        }
+    }
     var floatingShowCodex: Bool {
         get { isProviderShownInFloatingHUD(.codex) }
         set { setProviderShownInFloatingHUD(newValue, for: .codex) }
@@ -545,6 +589,10 @@ final class SettingsStore {
         orderedProviders.filter(\.supportsMenuBar)
     }
 
+    var orderedPopoverProviders: [QuotaProviderDescriptor] {
+        orderedProviders.filter(\.supportsPopover)
+    }
+
     var orderedFloatingProviders: [QuotaProviderDescriptor] {
         orderedProviders.filter(\.supportsFloatingHUD)
     }
@@ -651,6 +699,16 @@ final class SettingsStore {
         providerDisplaySettings[app] = settings
     }
 
+    func isProviderShownInPopover(_ app: QuotaApp) -> Bool {
+        providerDisplaySettings[app, default: .defaults(for: app)].popover
+    }
+
+    func setProviderShownInPopover(_ shown: Bool, for app: QuotaApp) {
+        var settings = providerDisplaySettings[app, default: .defaults(for: app)]
+        settings.popover = shown
+        providerDisplaySettings[app] = settings
+    }
+
     func isProviderShownInFloatingHUD(_ app: QuotaApp) -> Bool {
         providerDisplaySettings[app, default: .defaults(for: app)].floatingHUD
     }
@@ -665,8 +723,26 @@ final class SettingsStore {
         isProviderEnabled(app) && isProviderShownInMenuBar(app)
     }
 
+    func effectivePopoverVisibility(for app: QuotaApp) -> Bool {
+        isProviderEnabled(app) && isProviderShownInPopover(app)
+    }
+
     func effectiveFloatingVisibility(for app: QuotaApp) -> Bool {
         isProviderEnabled(app) && isProviderShownInFloatingHUD(app)
+    }
+
+    /// 只要菜单栏、弹出面板或已开启的桌面悬浮窗中至少有一个展示该 Agent，在线额度即处于活跃状态；
+    /// 三个生效展示位全部关闭时，停止后台额度刷新与低额度提醒，但保留用量统计与历史记录。
+    func isQuotaActive(for app: QuotaApp) -> Bool {
+        Self.isQuotaActive(
+            providerDisplaySettings[app, default: .defaults(for: app)],
+            floatingEnabled: floatingEnabled
+        )
+    }
+
+    private static func isQuotaActive(_ display: ProviderDisplaySettings, floatingEnabled: Bool) -> Bool {
+        guard display.enabled else { return false }
+        return display.menuBar || display.popover || (floatingEnabled && display.floatingHUD)
     }
 
     private static func loadProviderDisplaySettings(

@@ -144,7 +144,7 @@ struct PopoverRootView: View {
     /// header 说"刚刷新过"、下面每个服务却挂着报错,自相矛盾;而 `lastSuccessAt`
     /// 冷启动是从缓存的 `updatedAt` 恢复的,完全离线启动也会显示"X 前已刷新"。
     private func headerSubtitle(now: Date) -> String {
-        let states = enabledPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
         let latest = states.compactMap(\.lastSuccessAt).max()
         let failing = states.contains { $0.lastError != nil }
         let networkDown = Self.allFailuresAreNetwork(states)
@@ -180,8 +180,12 @@ struct PopoverRootView: View {
 
     @ViewBuilder
     private var content: some View {
-        let providers = SettingsStore.shared.orderedProviders.filter {
-            SettingsStore.shared.isProviderEnabled($0.app)
+        let settings = SettingsStore.shared
+        let providers = settings.orderedPopoverProviders.filter {
+            settings.effectivePopoverVisibility(for: $0.app)
+        }
+        let hasAnyEnabledProvider = settings.orderedProviders.contains {
+            settings.isProviderEnabled($0.app)
         }
         let hasImported = appState.importedCodexAccounts.contains(where: \.visibleInPopover)
         let includesCodex = providers.contains(where: { $0.app == .codex })
@@ -192,10 +196,14 @@ struct PopoverRootView: View {
 
         if providers.isEmpty && !hasImported {
             VStack(spacing: 6) {
-                Text(tr("No agents turned on", "未开启任何 Agent"))
+                Text(hasAnyEnabledProvider
+                    ? tr("No agents shown in Popover", "未在弹出面板中显示任何 Agent")
+                    : tr("No agents turned on", "未开启任何 Agent"))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text(tr("Turn one on in Settings → Agents & Accounts", "到「设置 → Agent 与账号」开启"))
+                Text(hasAnyEnabledProvider
+                    ? tr("Turn on Popover display in Settings → Agents & Accounts", "到「设置 → Agent 与账号」勾选「弹出面板」")
+                    : tr("Turn one on in Settings → Agents & Accounts", "到「设置 → Agent 与账号」开启"))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             }
@@ -379,7 +387,7 @@ struct PopoverRootView: View {
     /// 由 `storeXxx` 清空,所以它非空就等于"最近一次尝试没成功"。
     private var headerState: CCRefreshState? {
         let settings = SettingsStore.shared
-        let states = enabledPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
         guard !states.isEmpty else { return nil }
         let latest = states.compactMap(\.lastSuccessAt).max()
         let failing = states.contains { $0.lastError != nil }
@@ -402,7 +410,7 @@ struct PopoverRootView: View {
     /// 状态点 tooltip。失败态用专门文案,而不是只说"数据陈旧"——用户需要知道
     /// 看到的数字是上一次成功留下的,不是现在的。
     private func headerStateTooltip(_ state: CCRefreshState) -> String {
-        let states = enabledPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
         guard states.contains(where: { $0.lastError != nil }) else { return state.tooltip }
         if Self.allFailuresAreNetwork(states) {
             return tr(
@@ -416,9 +424,9 @@ struct PopoverRootView: View {
         )
     }
 
-    private var enabledPrimaryApps: [QuotaApp] {
-        SettingsStore.shared.orderedProviders.compactMap {
-            SettingsStore.shared.isProviderEnabled($0.app) ? $0.app : nil
+    private var popoverPrimaryApps: [QuotaApp] {
+        SettingsStore.shared.orderedPopoverProviders.compactMap {
+            SettingsStore.shared.effectivePopoverVisibility(for: $0.app) ? $0.app : nil
         }
     }
 

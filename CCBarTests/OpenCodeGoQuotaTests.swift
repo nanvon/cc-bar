@@ -22,6 +22,7 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         XCTAssertEqual(desc?.title, "OpenCode Go")
         XCTAssertEqual(desc?.showsCost, false)
         XCTAssertEqual(desc?.supportsMenuBar, true)
+        XCTAssertEqual(desc?.supportsPopover, true)
         XCTAssertEqual(desc?.supportsFloatingHUD, true)
 
         let order = QuotaProviderDescriptor.allProviders.map(\.app)
@@ -33,6 +34,7 @@ final class OpenCodeGoQuotaTests: XCTestCase {
         let defaults = ProviderDisplaySettings.defaults(for: .opencodeGo)
         XCTAssertFalse(defaults.enabled, "首次默认关闭，开启前不联网")
         XCTAssertTrue(defaults.menuBar)
+        XCTAssertTrue(defaults.popover)
         XCTAssertTrue(defaults.floatingHUD)
     }
 

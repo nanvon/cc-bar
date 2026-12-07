@@ -438,8 +438,10 @@ private struct ConfigureStep: View {
                     Toggle(tr("On", "开启"), isOn: Binding(
                         get: { settings.floatingEnabled },
                         set: { v in
+                            let previous = AppState.snapshotQuotaActivity(settings: settings)
                             settings.floatingEnabled = v
                             FloatingPanelController.shared.sync()
+                            appState.handleQuotaActivityChanges(previousActive: previous)
                         }
                     ))
                     .toggleStyle(.switch)

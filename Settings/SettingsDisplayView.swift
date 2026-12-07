@@ -3,6 +3,7 @@ import SwiftUI
 // MARK: - Display & Privacy View
 
 struct SettingsDisplayView: View {
+    @Environment(AppState.self) private var appState
     let settings: SettingsStore
     let highlightedSection: String?
     let onNavigateToServices: () -> Void
@@ -124,8 +125,10 @@ struct SettingsDisplayView: View {
                         Toggle("", isOn: Binding(
                             get: { settings.floatingEnabled },
                             set: { newValue in
+                                let previous = AppState.snapshotQuotaActivity(settings: settings)
                                 settings.floatingEnabled = newValue
                                 FloatingPanelController.shared.sync()
+                                appState.handleQuotaActivityChanges(previousActive: previous)
                             }
                         ))
                         .labelsHidden()

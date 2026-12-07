@@ -30,6 +30,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
     /// Cursor 是账号远端计量；三者复用同一组既有费用展示位。
     let showsCost: Bool
     let supportsMenuBar: Bool
+    let supportsPopover: Bool
     let supportsFloatingHUD: Bool
 
     var id: QuotaApp { app }
@@ -43,6 +44,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "C",
             showsCost: true,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -53,6 +55,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "K",
             showsCost: true,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -63,6 +66,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "A",
             showsCost: true,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -73,6 +77,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "C",
             showsCost: true,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -83,6 +88,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "⌘",
             showsCost: false,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -93,19 +99,22 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "G",
             showsCost: false,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
     ]
 
     /// 能力目录别名（默认顺序，不读用户排序）。UI 展示序请用
-    /// `SettingsStore.orderedProviders` / `orderedMenuBarProviders` / `orderedFloatingProviders`。
+    /// `SettingsStore.orderedProviders` / `orderedMenuBarProviders` / `orderedPopoverProviders` / `orderedFloatingProviders`。
     /// 保留这些名字是为了让调用点自我说明它在查哪个界面的能力集合；真正做过滤的只有
-    /// `menuBarProviders` / `floatingProviders`（按 `supportsMenuBar` / `supportsFloatingHUD`）。
+    /// `menuBarProviders` / `popoverProviders` / `floatingProviders`（按 `supportsMenuBar` / `supportsPopover` / `supportsFloatingHUD`）。
     static var primaryProviders: [QuotaProviderDescriptor] { allProviders }
 
     static var accountProviders: [QuotaProviderDescriptor] { allProviders }
 
-    static var popoverProviders: [QuotaProviderDescriptor] { allProviders }
+    static var popoverProviders: [QuotaProviderDescriptor] {
+        allProviders.filter(\.supportsPopover)
+    }
 
     static var menuBarProviders: [QuotaProviderDescriptor] {
         allProviders.filter(\.supportsMenuBar)

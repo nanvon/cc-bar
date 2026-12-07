@@ -40,7 +40,7 @@ struct SettingsNetworkView: View {
                 chinese: "后台刷新频率",
                 isHighlighted: highlightedSection == "network-polling"
             ) {
-                let antigravityClamped = settings.isProviderEnabled(.antigravity)
+                let antigravityClamped = settings.isQuotaActive(for: .antigravity)
                     && (settings.quotaInterval.seconds ?? 0) < QuotaRefreshPolicy.minSuccessInterval(for: .antigravity)
                 SettingsRow(
                     label: "Quota refresh interval",

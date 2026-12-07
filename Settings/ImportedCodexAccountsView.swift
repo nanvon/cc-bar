@@ -148,9 +148,9 @@ struct ImportedCodexAccountsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, 8)
 
-            // 菜单栏 / 悬浮窗两列：导入账号只在 Popover 显示，留空保持对齐。
+            // 菜单栏 / 弹出面板 / 悬浮窗三列：导入账号只在弹出面板显示，留空保持对齐。
             Color.clear
-                .frame(width: ServiceRowMetrics.destination * 2, height: 1)
+                .frame(width: ServiceRowMetrics.destinationsWidth, height: 1)
 
             Menu {
                 Button(tr("Reset Credits…", "额度重置次数…")) {

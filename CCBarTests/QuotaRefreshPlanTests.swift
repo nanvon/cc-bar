@@ -97,6 +97,7 @@ final class QuotaRefreshPlanTests: XCTestCase {
 
         XCTAssertFalse(defaults.enabled)
         XCTAssertFalse(defaults.menuBar)
+        XCTAssertTrue(defaults.popover)
         XCTAssertFalse(defaults.floatingHUD)
     }
 
@@ -122,24 +123,105 @@ final class QuotaRefreshPlanTests: XCTestCase {
 
         XCTAssertFalse(defaults.enabled)
         XCTAssertTrue(defaults.menuBar)
+        XCTAssertTrue(defaults.popover)
         XCTAssertTrue(defaults.floatingHUD)
+    }
+
+    func testLegacyProviderDisplaySettingsJSONDecodesPopoverAsTrue() throws {
+        let legacyJSON = #"{"enabled":true,"menuBar":false,"floatingHUD":true}"#
+        let decoded = try JSONDecoder().decode(
+            ProviderDisplaySettings.self,
+            from: Data(legacyJSON.utf8)
+        )
+        XCTAssertTrue(decoded.enabled)
+        XCTAssertFalse(decoded.menuBar)
+        XCTAssertTrue(decoded.popover)
+        XCTAssertTrue(decoded.floatingHUD)
+    }
+
+    func testCursorUsageRefreshRemainsIndependentFromQuota() {
+        let plan = QuotaRefreshPlan.make(
+            showCodex: false,
+            showClaude: false,
+            showCursor: false,
+            showCursorUsage: true,
+            hasVisibleImported: false
+        )
+        XCTAssertFalse(plan.refreshCursor)
+        XCTAssertTrue(plan.refreshCursorUsage)
+        XCTAssertTrue(plan.needsCursorAuth)
     }
 
     // MARK: - 镜像判定矩阵（AppState 展示层）
 
     private var appState: AppState!
-    private var savedShowCodex: Bool!
+    private var savedCodexDisplay: ProviderDisplaySettings?
+    private var savedFloatingEnabled: Bool!
 
+    @MainActor
     override func setUp() {
         super.setUp()
-        savedShowCodex = SettingsStore.shared.showCodex
+        savedCodexDisplay = SettingsStore.shared.providerDisplaySettings[.codex]
+        savedFloatingEnabled = SettingsStore.shared.floatingEnabled
         appState = AppState()
     }
 
+    @MainActor
     override func tearDown() {
-        SettingsStore.shared.showCodex = savedShowCodex
+        if let savedCodexDisplay {
+            SettingsStore.shared.providerDisplaySettings[.codex] = savedCodexDisplay
+        } else {
+            SettingsStore.shared.providerDisplaySettings.removeValue(forKey: .codex)
+        }
+        SettingsStore.shared.floatingEnabled = savedFloatingEnabled
         appState = nil
         super.tearDown()
+    }
+
+    @MainActor
+    func testIsQuotaActiveMatrix() {
+        let settings = SettingsStore.shared
+
+        settings.floatingEnabled = false
+        settings.providerDisplaySettings[.codex] = ProviderDisplaySettings(
+            enabled: false, menuBar: true, popover: true, floatingHUD: true
+        )
+        XCTAssertFalse(settings.isQuotaActive(for: .codex))
+
+        settings.providerDisplaySettings[.codex] = ProviderDisplaySettings(
+            enabled: true, menuBar: false, popover: false, floatingHUD: true
+        )
+        XCTAssertFalse(settings.isQuotaActive(for: .codex), "全局悬浮窗关闭时仅开 floatingHUD 不算活跃")
+
+        settings.floatingEnabled = true
+        XCTAssertTrue(settings.isQuotaActive(for: .codex), "全局悬浮窗开启后 floatingHUD 生效")
+
+        settings.floatingEnabled = false
+        settings.providerDisplaySettings[.codex] = ProviderDisplaySettings(
+            enabled: true, menuBar: true, popover: false, floatingHUD: false
+        )
+        XCTAssertTrue(settings.isQuotaActive(for: .codex))
+
+        settings.providerDisplaySettings[.codex] = ProviderDisplaySettings(
+            enabled: true, menuBar: false, popover: true, floatingHUD: false
+        )
+        XCTAssertTrue(settings.isQuotaActive(for: .codex))
+
+        settings.providerDisplaySettings[.codex] = ProviderDisplaySettings(
+            enabled: true, menuBar: false, popover: false, floatingHUD: false
+        )
+        XCTAssertFalse(settings.isQuotaActive(for: .codex))
+    }
+
+    @MainActor
+    func testMirrorDisabledWhenPrimaryDisplaysAllOff() {
+        appState.codexAccount = makePrimary(accountId: "acc-1", userId: "user-1")
+        let imported = makeAccount(id: "acc-1:user-1")
+        SettingsStore.shared.floatingEnabled = false
+        SettingsStore.shared.providerDisplaySettings[.codex] = ProviderDisplaySettings(
+            enabled: true, menuBar: false, popover: false, floatingHUD: true
+        )
+        XCTAssertFalse(appState.importedCodexAccountMirrorsPrimary(imported))
     }
 
     private func makeAccount(id: String) -> ImportedCodexAccount {

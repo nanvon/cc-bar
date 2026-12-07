@@ -203,7 +203,9 @@ enum DiagnosticsBundle {
                 "provider \(provider.app.rawValue)",
                 "enabled=\(settings.isProviderEnabled(provider.app))"
                     + " menuBar=\(settings.isProviderShownInMenuBar(provider.app))"
+                    + " popover=\(settings.isProviderShownInPopover(provider.app))"
                     + " hud=\(settings.isProviderShownInFloatingHUD(provider.app))"
+                    + " quotaActive=\(settings.isQuotaActive(for: provider.app))"
             )
         }
         for app in UsageApp.allCases {

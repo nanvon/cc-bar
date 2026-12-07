@@ -170,7 +170,7 @@ struct CommandCodeCredentialSheet: View {
 
         Task {
             await appState.loadCommandCode()
-            if SettingsStore.shared.isProviderEnabled(.commandCode) {
+            if SettingsStore.shared.isQuotaActive(for: .commandCode) {
                 await appState.refreshQuotas(reason: .userInitiated)
             }
             isSaving = false

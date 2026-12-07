@@ -366,7 +366,7 @@ final class AppState {
         guard !isPreparingForTermination, settings.quotaAlertRuntimeVersion == observation.settingsVersion else { return nil }
         let app = observation.raw.app
         if observation.entry == "primary:\(app.rawValue)" {
-            guard settings.isProviderEnabled(app), primaryQuotaAlertVersion(for: app) == observation.entryVersion,
+            guard settings.isQuotaActive(for: app), primaryQuotaAlertVersion(for: app) == observation.entryVersion,
                   primaryQuotaAlertIdentity(for: app) == observation.identity else { return nil }
             return QuotaAlertDisplayContext(name: primaryQuotaAlertName(for: app), privacyKey: observation.entry)
         }
@@ -531,6 +531,32 @@ final class AppState {
         scheduler.setUsageInterval(settings.usageInterval.seconds)
     }
 
+    static func snapshotQuotaActivity(settings: SettingsStore = .shared) -> [QuotaApp: Bool] {
+        Dictionary(uniqueKeysWithValues: QuotaApp.allCases.map { ($0, settings.isQuotaActive(for: $0)) })
+    }
+
+    func handleQuotaActivityChanges(previousActive: [QuotaApp: Bool]) {
+        let settings = SettingsStore.shared
+        var needsRefresh = false
+        for (app, wasActive) in previousActive {
+            let isNowActive = settings.isQuotaActive(for: app)
+            if !wasActive && isNowActive {
+                needsRefresh = true
+            } else if wasActive && !isNowActive {
+                quotaNotifications.removeNotifications(
+                    accountKey: QuotaAlertIdentity.digest(["primary:\(app.rawValue)"])
+                )
+            }
+        }
+        if needsRefresh {
+            Task { await refreshQuotas(reason: .userInitiated) }
+        }
+    }
+
+    func handleQuotaActivityChange(for app: QuotaApp, wasActive: Bool) {
+        handleQuotaActivityChanges(previousActive: [app: wasActive])
+    }
+
     func refreshNow() async {
         guard beginStateOperation() else { return }
         defer { activeStateOperations -= 1 }
@@ -557,22 +583,24 @@ final class AppState {
         defer { activeStateOperations -= 1 }
         quotaRefreshBatchDepth += 1
         defer { endQuotaRefreshBatch() }
+        let settings = SettingsStore.shared
         let plan = QuotaRefreshPlan.make(
-            showCodex: SettingsStore.shared.showCodex,
-            showClaude: SettingsStore.shared.showClaude,
-            showAntigravity: SettingsStore.shared.showAntigravity,
-            // Cursor 额度展示与远端统计可分别启用；任一入口启用后才允许网络刷新。
+            showCodex: settings.isQuotaActive(for: .codex),
+            showClaude: settings.isQuotaActive(for: .claude),
+            showAntigravity: settings.isQuotaActive(for: .antigravity),
+            showCursor: settings.isQuotaActive(for: .cursor),
+            // Cursor 额度展示与远端统计可分别启用；统计开启时照常拉取远端用量，
             // 这里刻意读用户偏好而不是 isUsageServiceEffectivelyVisible：后者依赖账号检测结果，
             // 账号一旦丢失就会把刷新链路一起关掉，从而再也检测不回来。
-            showCursor: SettingsStore.shared.isProviderEnabled(.cursor)
-                || SettingsStore.shared.isUsageServiceVisible(.cursor),
-            showCommandCode: SettingsStore.shared.isProviderEnabled(.commandCode),
-            showOpenCodeGo: SettingsStore.shared.isProviderEnabled(.opencodeGo),
+            showCursorUsage: settings.isUsageServiceVisible(.cursor),
+            showCommandCode: settings.isQuotaActive(for: .commandCode),
+            showOpenCodeGo: settings.isQuotaActive(for: .opencodeGo),
             hasVisibleImported: importedCodexAccounts.contains(where: \.visibleInPopover)
         )
         AppLog.debug(.quota, """
             refresh plan reason=\(reason) codex=\(plan.refreshCodex) claude=\(plan.refreshClaude) \
             antigravity=\(plan.refreshAntigravity) cursor=\(plan.refreshCursor) \
+            cursorUsage=\(plan.refreshCursorUsage) \
             commandCode=\(plan.refreshCommandCode) opencodeGo=\(plan.refreshOpenCodeGo) \
             imported=\(plan.refreshImported)
             """)
@@ -580,7 +608,7 @@ final class AppState {
         if plan.refreshCodex { await loadCodex() }
         if plan.refreshClaude { await loadClaude() }
         if plan.refreshAntigravity { await loadAntigravity() }
-        if plan.refreshCursor {
+        if plan.needsCursorAuth {
             await loadCursor()
             handleCursorAccessRequest()
         }
@@ -615,15 +643,19 @@ final class AppState {
                     await self?.loadAntigravityQuota(reason: reason)
                 }
             }
-            if plan.refreshCursor {
+            if plan.needsCursorAuth {
                 group.addTask { [weak self] in
                     guard let self else { return }
-                    await self.loadCursorQuota(reason: reason)
-                    // 远端用量与额度是两个独立接口：usage-summary 失败、限流退避或返回空额度时，
+                    if plan.refreshCursor {
+                        await self.loadCursorQuota(reason: reason)
+                    }
+                    // 远端用量与额度是两个独立接口：usage-summary 失败、限流退避、停用额度或返回空额度时，
                     // get-filtered-usage-events 仍应照常拉取，否则统计页会永远停在"暂不可用"。
                     // 节流由 UsageService 自己的 inFlight / backoff 负责，不复用额度的刷新门禁。
-                    let snapshot = await self.cursorQuota
-                    await self.refreshCursorRemoteUsage(snapshot: snapshot)
+                    if plan.refreshCursorUsage {
+                        let snapshot = await self.cursorQuota
+                        await self.refreshCursorRemoteUsage(snapshot: snapshot)
+                    }
                 }
             }
             if plan.refreshCommandCode {
@@ -1230,8 +1262,8 @@ final class AppState {
     /// 判断某导入账号是否与当前 CLI 主账号是同一身份(accountId 相等,且 userId 相等或有一方缺失)。
     /// 展示层(Popover / 统计页)据此对同一身份去重,只显示一次;设置页作为管理界面不去重。
     func importedCodexAccountMirrorsPrimary(_ account: ImportedCodexAccount) -> Bool {
-        // 主 Provider 关闭时不能镜像内存里的旧快照；可见导入账号必须用自己的凭据独立刷新。
-        guard SettingsStore.shared.showCodex else { return false }
+        // 主 Provider 停刷时不能镜像内存里的旧快照；可见导入账号必须用自己的凭据独立刷新。
+        guard SettingsStore.shared.isQuotaActive(for: .codex) else { return false }
         return importedCodexIdentityMatchesPrimary(account)
     }
 
@@ -1852,7 +1884,7 @@ final class AppState {
         // 登录态加密时要读钥匙串：Cursor 开着，或用户已走过授权说明时才读；
         // 否则启动时的登录态检测会为一个没开启的服务弹授权框。
         let settings = SettingsStore.shared
-        let allowKeychainRead = settings.isProviderEnabled(.cursor)
+        let allowKeychainRead = settings.isQuotaActive(for: .cursor)
             || settings.isUsageServiceVisible(.cursor)
             || CursorAuth.hasExplainedAccess
         do {
@@ -2746,7 +2778,7 @@ final class AppState {
         let settings = SettingsStore.shared
         var lines: [(key: String, level: AppLogLevel, text: String)] = []
 
-        if settings.isProviderEnabled(.codex) {
+        if settings.isQuotaActive(for: .codex) {
             if let q = codexQuota {
                 lines.append((
                     "codex", .info,
@@ -2756,7 +2788,7 @@ final class AppState {
                 lines.append(("codex", .warn, "codex fetch failed: \(Redact.message(codexQuotaError))"))
             }
         }
-        if settings.isProviderEnabled(.claude) {
+        if settings.isQuotaActive(for: .claude) {
             if let q = claudeQuota {
                 lines.append((
                     "claude", .info,
@@ -2772,7 +2804,7 @@ final class AppState {
                 lines.append(("claude", .warn, "claude fetch failed: \(Redact.message(claudeQuotaError))"))
             }
         }
-        if settings.isProviderEnabled(.antigravity) {
+        if settings.isQuotaActive(for: .antigravity) {
             if let q = antigravityQuota {
                 var extra = ""
                 if let gw = q.geminiWindow { extra += " GM=\(format(window: gw))" }
@@ -2795,7 +2827,7 @@ final class AppState {
                 ))
             }
         }
-        if settings.isProviderEnabled(.cursor) {
+        if settings.isQuotaActive(for: .cursor) {
             if let q = cursorQuota {
                 lines.append((
                     "cursor", .info,
@@ -2808,7 +2840,7 @@ final class AppState {
                 ))
             }
         }
-        if settings.isProviderEnabled(.commandCode) {
+        if settings.isQuotaActive(for: .commandCode) {
             if let q = commandCodeQuota {
                 lines.append((
                     "commandCode", .info,
@@ -2821,7 +2853,7 @@ final class AppState {
                 ))
             }
         }
-        if settings.isProviderEnabled(.opencodeGo) {
+        if settings.isQuotaActive(for: .opencodeGo) {
             if let q = opencodeGoQuota {
                 lines.append((
                     "opencodeGo", .info,
@@ -2836,7 +2868,7 @@ final class AppState {
         }
         // 远端用量和额度是两个独立接口，失败原因必须单独可见，
         // 否则统计页只剩一句"暂不可用"，无法区分未登录和拉取失败。
-        if settings.isProviderEnabled(.cursor) || settings.isUsageServiceVisible(.cursor) {
+        if settings.isUsageServiceVisible(.cursor) {
             if let error = usageService.cursorRemoteUsageError {
                 lines.append((
                     "cursor.usage", .warn,

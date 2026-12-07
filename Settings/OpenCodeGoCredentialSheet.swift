@@ -165,7 +165,7 @@ struct OpenCodeGoCredentialSheet: View {
 
         Task {
             await appState.loadOpenCodeGo()
-            if SettingsStore.shared.isProviderEnabled(.opencodeGo) {
+            if SettingsStore.shared.isQuotaActive(for: .opencodeGo) {
                 await appState.refreshQuotas(reason: .userInitiated)
             }
             isSaving = false

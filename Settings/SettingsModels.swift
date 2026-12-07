@@ -344,10 +344,13 @@ enum ServiceRowMetrics {
     static let tileGap: CGFloat = 12
     /// 名称文字起点：内边距 + 手柄列 + 手柄间距 + tile + tile 间距。分隔线从这里开始。
     static let textLeading: CGFloat = leadingPadding + handleWidth + handleGap + tileSize + tileGap
-    /// 菜单栏 / 悬浮窗单按钮固定宽度与间距，两列总宽精确等于 `destination * 2`。
+    /// 菜单栏 / 弹出面板 / 悬浮窗单按钮固定宽度与间距，展示位容器总宽精确等于 `destinationsWidth`。
     static let destinationItemWidth: CGFloat = 64
     static let destinationItemGap: CGFloat = 6
-    static let destination: CGFloat = (destinationItemWidth * 2 + destinationItemGap) / 2
+    static let destinationCount: Int = 3
+    static let destinationsWidth: CGFloat =
+        destinationItemWidth * CGFloat(destinationCount)
+        + destinationItemGap * CGFloat(destinationCount - 1)
     static let info: CGFloat = 28
     static let toggle: CGFloat = 38
 }
