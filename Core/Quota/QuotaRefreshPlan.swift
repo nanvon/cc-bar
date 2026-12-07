@@ -115,3 +115,59 @@ nonisolated enum QuotaRefreshPolicy {
         }
     }
 }
+
+/// 额度重置次数（Reset Credits）的低频同步策略。
+/// 常规周期刷新按 30 分钟（成功）/ 15 分钟（失败）节流；当观测到已用额度大幅回落时提前同步，及时扣减次数。
+nonisolated enum ResetCreditsRefreshPolicy {
+    static let successInterval: TimeInterval = 30 * 60
+    static let failureRetryInterval: TimeInterval = 15 * 60
+    static let manualMinInterval: TimeInterval = 15
+    static let quotaDropTriggerThreshold: Double = 20
+
+    struct Attempt: Sendable, Equatable {
+        var at: Date
+        var succeeded: Bool
+    }
+
+    static func didQuotaDropSignificantly(previous: QuotaSnapshot?, current: QuotaSnapshot) -> Bool {
+        guard let previous else { return false }
+        if let prevPrimary = previous.primaryWindow,
+           let currPrimary = current.primaryWindow,
+           prevPrimary.usedPercent - currPrimary.usedPercent >= quotaDropTriggerThreshold
+        {
+            return true
+        }
+        if let prevSecondary = previous.secondaryWindow,
+           let currSecondary = current.secondaryWindow,
+           prevSecondary.usedPercent - currSecondary.usedPercent >= quotaDropTriggerThreshold
+        {
+            return true
+        }
+        return false
+    }
+
+    static func shouldRefresh(
+        attempt: Attempt?,
+        currentCredits: ResetCreditsSnapshot?,
+        previousQuota: QuotaSnapshot?,
+        currentQuota: QuotaSnapshot,
+        reason: QuotaRefreshReason,
+        now: Date
+    ) -> Bool {
+        guard let attempt else { return true }
+        let elapsed = now.timeIntervalSince(attempt.at)
+        switch reason {
+        case .userInitiated:
+            return elapsed >= manualMinInterval
+        case .periodic:
+            if !attempt.succeeded {
+                return elapsed >= failureRetryInterval
+            }
+            if elapsed >= successInterval {
+                return true
+            }
+            return (currentCredits?.effectiveAvailableCount(at: now) ?? 0) > 0
+                && didQuotaDropSignificantly(previous: previousQuota, current: currentQuota)
+        }
+    }
+}

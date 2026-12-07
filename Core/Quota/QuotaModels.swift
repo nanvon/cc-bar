@@ -171,11 +171,62 @@ nonisolated struct QuotaRefreshState: Sendable, Equatable {
     var failureCooldownUntil: Date?
 }
 
+nonisolated struct ResetCreditItem: Sendable, Equatable, Codable, Identifiable {
+    var status: String
+    var title: String
+    var grantedAt: Date?
+    var expiresAt: Date?
+
+    var id: String {
+        "\(title)-\(status)-\(grantedAt?.timeIntervalSince1970 ?? 0)-\(expiresAt?.timeIntervalSince1970 ?? 0)"
+    }
+}
+
+nonisolated struct ResetCreditsSnapshot: Sendable, Equatable, Codable {
+    var availableCount: Int
+    var credits: [ResetCreditItem]
+    var fetchedAt: Date
+
+    private static func isActiveStatus(_ status: String) -> Bool {
+        let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty || normalized == "active" || normalized == "available"
+    }
+
+    func activeCredits(at now: Date = Date()) -> [ResetCreditItem] {
+        credits
+            .filter { Self.isActiveStatus($0.status) && ($0.expiresAt == nil || $0.expiresAt! > now) }
+            .sorted { lhs, rhs in
+                switch (lhs.expiresAt, rhs.expiresAt) {
+                case let (l?, r?): return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return false
+                }
+            }
+    }
+
+    func effectiveAvailableCount(at now: Date = Date()) -> Int {
+        guard availableCount > 0 else { return 0 }
+        let statusActive = credits.filter { Self.isActiveStatus($0.status) }
+        guard !statusActive.isEmpty else { return availableCount }
+        if statusActive.allSatisfy({ $0.expiresAt != nil }) {
+            let unexpired = statusActive.filter { $0.expiresAt! > now }.count
+            return min(availableCount, unexpired)
+        }
+        return availableCount
+    }
+
+    func earliestExpiration(after now: Date = Date()) -> Date? {
+        activeCredits(at: now).compactMap(\.expiresAt).min()
+    }
+}
+
 nonisolated struct PrimaryQuotaState: Sendable, Equatable {
     var snapshot: QuotaSnapshot?
     var error: String?
     var source: QuotaSnapshotSource?
     var refresh = QuotaRefreshState()
+    var resetCredits: ResetCreditsSnapshot? = nil
 }
 
 nonisolated struct QuotaWindow: Sendable, Equatable, Codable {

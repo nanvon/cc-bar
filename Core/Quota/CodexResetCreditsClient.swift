@@ -9,17 +9,15 @@ import Foundation
 enum CodexResetCreditsClient {
     nonisolated static let endpoint = URL(string: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")!
 
-    struct Credit: Sendable, Identifiable {
-        var id: String { "\(title)-\(status)-\(grantedAt?.timeIntervalSince1970 ?? 0)" }
-        var status: String
-        var title: String
-        var grantedAt: Date?
-        var expiresAt: Date?
-    }
+    typealias Credit = ResetCreditItem
 
-    struct Fetched: Sendable {
+    struct Fetched: Sendable, Equatable {
         var availableCount: Int
         var credits: [Credit]
+
+        func asSnapshot(fetchedAt: Date = Date()) -> ResetCreditsSnapshot {
+            ResetCreditsSnapshot(availableCount: availableCount, credits: credits, fetchedAt: fetchedAt)
+        }
     }
 
     nonisolated static func fetch(
@@ -28,6 +26,7 @@ enum CodexResetCreditsClient {
     ) async -> Result<Fetched, QuotaError> {
         var req = URLRequest(url: endpoint)
         req.httpMethod = "GET"
+        req.timeoutInterval = 15
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("codex-cli", forHTTPHeaderField: "User-Agent")
@@ -51,7 +50,7 @@ enum CodexResetCreditsClient {
         return .success(parse(root: root))
     }
 
-    nonisolated private static func parse(root: [String: Any]) -> Fetched {
+    nonisolated static func parse(root: [String: Any]) -> Fetched {
         let availableCount = (root["available_count"] as? Int)
             ?? (root["available_count"] as? Double).map(Int.init)
             ?? 0

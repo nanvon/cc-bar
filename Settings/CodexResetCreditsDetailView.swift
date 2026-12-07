@@ -251,11 +251,7 @@ struct CodexResetCreditsSheet: View {
     }
 
     private func displayTitle(for credit: CodexResetCreditsClient.Credit) -> String {
-        let raw = credit.title.isEmpty ? credit.status : credit.title
-        if raw == "Full reset" || raw == "full_reset" {
-            return tr("Full reset (weekly + 5-hour)", "完全重置（每周 + 5 小时）")
-        }
-        return raw
+        ResetCreditsFormatting.displayTitle(for: credit)
     }
 
     private static let dateFormatter: DateFormatter = {

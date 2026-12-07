@@ -7,17 +7,21 @@ nonisolated struct QuotaCacheRecord: Sendable, Equatable, Codable {
     /// 账号绑定，防止账号切换串缓存。Cursor 为 JWT userID；Codex / Claude 为写入时的
     /// 周期账号键（`QuotaHistoryAccountKey`），仅用于启动补记周期时校验账号，旧缓存为 nil。
     var accountID: String?
+    /// 额度重置次数快照（按账号低频同步并缓存）。旧缓存为 nil。
+    var resetCredits: ResetCreditsSnapshot?
 
     init(
         snapshot: QuotaSnapshot,
         source: QuotaSnapshotSource,
         updatedAt: Date,
-        accountID: String? = nil
+        accountID: String? = nil,
+        resetCredits: ResetCreditsSnapshot? = nil
     ) {
         self.snapshot = snapshot
         self.source = source
         self.updatedAt = updatedAt
         self.accountID = accountID
+        self.resetCredits = resetCredits
     }
 }
 

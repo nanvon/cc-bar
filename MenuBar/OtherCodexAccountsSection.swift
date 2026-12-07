@@ -60,53 +60,86 @@ private struct ImportedCodexRow: View {
     @Environment(AppState.self) private var appState
     let account: ImportedCodexAccount
 
+    @State private var isResetCreditsExpanded = false
+
     private var snapshot: QuotaSnapshot? { appState.importedCodexQuota(for: account) }
     private var error: String? { appState.importedCodexError(for: account) }
     private var refreshState: QuotaRefreshState {
         appState.importedCodexRefreshState(for: account)
     }
+    private var resetCredits: ResetCreditsSnapshot? {
+        appState.importedCodexResetCredits(for: account)
+    }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            // 左：名称 + 副标题；隐私模式使用跨页面一致的匿名账号编号。
-            VStack(alignment: .leading, spacing: 1) {
-                if !displayName.isEmpty {
-                    Text(displayName)
-                        .font(.system(size: 12))
-                        .lineLimit(1)
+        let resetCount = resetCredits?.effectiveAvailableCount() ?? 0
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                // 左：名称 + 副标题；隐私模式使用跨页面一致的匿名账号编号。
+                VStack(alignment: .leading, spacing: 1) {
+                    if !displayName.isEmpty {
+                        Text(displayName)
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                    }
+                    if !displaySubtitle.isEmpty || (resetCredits != nil && resetCount > 0) {
+                        HStack(spacing: 4) {
+                            if !displaySubtitle.isEmpty {
+                                Text(displaySubtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            if let resetCredits, resetCount > 0 {
+                                ResetCreditsBadgeButton(
+                                    snapshot: resetCredits,
+                                    isExpanded: isResetCreditsExpanded,
+                                    style: .compact
+                                ) {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        isResetCreditsExpanded.toggle()
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                if !displaySubtitle.isEmpty {
-                    Text(displaySubtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                // 与主卡标签列同宽，`codex-work` 这类常见别名不再截断。
+                .frame(width: 72, alignment: .leading)
+
+                // 右：服务端主要额度 + 可选次要额度
+                if let snap = snapshot {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let primary = snap.primaryLimit {
+                            quotaRow(label: compactLabel(for: primary.kind), window: primary.window)
+                        } else {
+                            quotaRow(label: "NOW", window: nil)
+                        }
+                        if let secondary = snap.secondaryLimit,
+                           secondary.id != snap.primaryLimit?.id
+                        {
+                            quotaRow(label: compactLabel(for: secondary.kind), window: secondary.window)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    loadingOrError
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            // 与主卡标签列同宽，`codex-work` 这类常见别名不再截断。
-            .frame(width: 72, alignment: .leading)
 
-            // 右：服务端主要额度 + 可选次要额度
-            if let snap = snapshot {
-                VStack(alignment: .leading, spacing: 5) {
-                    if let primary = snap.primaryLimit {
-                        quotaRow(label: compactLabel(for: primary.kind), window: primary.window)
-                    } else {
-                        quotaRow(label: "NOW", window: nil)
-                    }
-                    if let secondary = snap.secondaryLimit,
-                       secondary.id != snap.primaryLimit?.id
-                    {
-                        quotaRow(label: compactLabel(for: secondary.kind), window: secondary.window)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                loadingOrError
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            if isResetCreditsExpanded, let resetCredits, resetCount > 0 {
+                ResetCreditsInlinePanel(snapshot: resetCredits)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
+        .onChange(of: resetCount) { _, newCount in
+            if newCount == 0 {
+                isResetCreditsExpanded = false
+            }
+        }
     }
 
     // MARK: 进度行
@@ -193,12 +226,11 @@ private struct ImportedCodexRow: View {
             return ""
         }
         var parts: [String] = []
-        // 有别名时名称不含 email，subtitle 补上 email；无别名时名称已是 email 用户名，不再重复。
-        // email 可空（PAT 导入、无 email claim），此时仍保留 plan。
+        // 套餐放前面，再拼邮箱（有别名且开启邮箱时），保证左侧 72pt 列同时带重置角标时优先保留套餐名。
+        if let plan = CodexAccount.planName(account.planType) { parts.append(plan) }
         if SettingsStore.shared.popoverShowsEmail, let email = account.email, !email.isEmpty, !account.alias.isEmpty {
             parts.append(email)
         }
-        if let plan = CodexAccount.planName(account.planType) { parts.append(plan) }
         return parts.joined(separator: " · ")
     }
 
