@@ -584,7 +584,7 @@ nonisolated enum AntigravityScanner {
         if genericNames.contains(model) || model.hasSuffix("-default") || model.contains("-agent") {
             return nil
         }
-        let suffixes = [#"-(thinking|trial|extra-low|high|medium|low|n)$"#, #"-exp(-[a-z0-9]+)?$"#]
+        let suffixes = [#"-(thinking|trial|extra-low|high|medium|low|control|n)$"#, #"-exp(-[a-z0-9]+)?$"#]
         var stripped = true
         while stripped {
             stripped = false
@@ -615,6 +615,10 @@ nonisolated enum AntigravityScanner {
         "gemini-3-flash": "gemini-3-flash-preview",
         "gemini-3.1-pro-preview": "gemini-3.1-pro",
         "model_openai_gpt_oss_120b_medium": "gpt-oss-120b",
+        "gemini-pro-orchestrator": "gemini-4-carbon",
+        "gemini-pro-orchestrator-argon": "gemini-4-argon",
+        "gemini-pro-orchestrator-neon": "gemini-4-neon",
+        "gemini-flash-worker-agy": "gemini-4-hydrogen",
     ]
 
     /// `MODEL_PLACEHOLDER_M<n>`，生成元数据里的模型编号为 1000 + n。
@@ -665,15 +669,15 @@ nonisolated enum AntigravityScanner {
         534: "gemini-4-neon", // Antigravity Context Window Monitor 1.17.2：Neon Low
         535: "gemini-4-neon", // Antigravity Context Window Monitor 1.17.2：Neon XHigh
 
-        // 编排器（Orchestrator）没有单独价格，按其底层模型计价，与 cc-switch 一致。
+        // 编排器 / worker 没有单独价格，按其底层模型计价，与 cc-switch 一致。
         667: "gemini-4-carbon", // Monitor models.ts / antigravity-mobile / antigravity-pulse：Orchestrator (Carbon)
         681: "gemini-4-argon", // Monitor models.ts / antigravity-mobile / antigravity-pulse：Orchestrator (Argon)
         537: "gemini-4-neon", // Monitor 1.17.2 / ceshine parser.py：Orchestrator (Neon)
+        669: "gemini-4-hydrogen", // cc-switch native_models.rs：gemini-flash-worker-agy → Hydrogen
 
         // 以下编号不映射，resolveModel 返回 nil（记 unknown、不查价）：
         // - 464：仅 ceshine 记为 Hydrogen XHigh，gproxy 未列，单源
         // - 668：仅 ceshine 记为 gemini-pro-orchestrator-g1-pro，单源
-        // - 669：Monitor / cockpit-tools 记为 gemini-flash-worker-agy，归到哪个底层模型只有 cc-switch 一家
     ]
 
     /// 早期版本直接写的模型编号。

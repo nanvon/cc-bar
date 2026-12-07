@@ -306,6 +306,15 @@ final class AntigravityScannerTests: XCTestCase {
         XCTAssertEqual(AntigravityScanner.resolveModel(
             name: "gemini-pro-default", modelID: nil, placeholder: nil, displayName: nil
         ), "gemini-3.1-pro")
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: "gemini-3.8-flash-control", modelID: nil, placeholder: nil, displayName: nil
+        ), "gemini-3.8-flash")
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: "gemini-pro-orchestrator-neon", modelID: nil, placeholder: nil, displayName: nil
+        ), "gemini-4-neon")
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: "gemini-flash-worker-agy", modelID: nil, placeholder: nil, displayName: nil
+        ), "gemini-4-hydrogen")
         XCTAssertNil(AntigravityScanner.resolveModel(
             name: "gemini-internal-model", modelID: nil, placeholder: nil, displayName: nil
         ))
@@ -321,8 +330,8 @@ final class AntigravityScannerTests: XCTestCase {
             1527: "gemini-4-hydrogen", 1528: "gemini-4-hydrogen",
             1465: "gemini-4-neon", 1466: "gemini-4-neon", 1467: "gemini-4-neon", 1468: "gemini-4-neon",
             1532: "gemini-4-neon", 1533: "gemini-4-neon", 1534: "gemini-4-neon", 1535: "gemini-4-neon",
-            // 编排器按底层模型计价。
-            1667: "gemini-4-carbon", 1681: "gemini-4-argon", 1537: "gemini-4-neon",
+            // 编排器 / worker 按底层模型计价。
+            1667: "gemini-4-carbon", 1681: "gemini-4-argon", 1537: "gemini-4-neon", 1669: "gemini-4-hydrogen",
         ]
         for (modelID, model) in expected {
             XCTAssertEqual(AntigravityScanner.resolveModel(
@@ -334,21 +343,19 @@ final class AntigravityScannerTests: XCTestCase {
             "MODEL_PLACEHOLDER_M525": "gemini-4-hydrogen",
             "MODEL_PLACEHOLDER_M532": "gemini-4-neon",
             "MODEL_PLACEHOLDER_M537": "gemini-4-neon",
+            "MODEL_PLACEHOLDER_M669": "gemini-4-hydrogen",
         ] {
             XCTAssertEqual(AntigravityScanner.resolveModel(
                 name: nil, modelID: nil, placeholder: placeholder, displayName: nil
             ), model, placeholder)
         }
         // 单源或身份不符的编号不映射：resolveModel 返回 nil（unknown、不查价）。
-        let unresolvedIDs: [UInt64] = [1464, 1668, 1669]
+        let unresolvedIDs: [UInt64] = [1464, 1668]
         for modelID in unresolvedIDs {
             XCTAssertNil(AntigravityScanner.resolveModel(
                 name: nil, modelID: modelID, placeholder: nil, displayName: nil
             ), "MODEL_PLACEHOLDER_M\(modelID - 1000) 应为 nil")
         }
-        XCTAssertNil(AntigravityScanner.resolveModel(
-            name: nil, modelID: nil, placeholder: "MODEL_PLACEHOLDER_M669", displayName: nil
-        ))
     }
 
     func testUnresolvedModelDoesNotInheritPreviousModel() throws {

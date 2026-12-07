@@ -675,16 +675,16 @@ enum CodexJSONLScanner {
         return 0
     }
 
-    /// 保持为 internal，供脱敏 JSONL fixture 单测验证设置切换与未知值处理。
+    /// 保持为 internal，供脱敏 JSONL fixture 单测验证设置切换与默认回退。
+    /// Codex 只区分 priority / fast；未设置或未知的 service_tier 统一按 Standard，避免缺省或新档位整段缺价。
     nonisolated static func speed(fromServiceTier value: String?) -> UsageSpeed {
         switch value?.lowercased() {
         case "priority", "fast": return .fast
-        case "default": return .standard
-        default: return .unknown
+        default: return .standard
         }
     }
 
-    /// 解析 Codex 实际 JSONL 的嵌套设置事件；未知档位仍返回设置对象并标成 unknown。
+    /// 解析 Codex 实际 JSONL 的嵌套设置事件；未携带或未识别的 service_tier 默认按 Standard。
     nonisolated static func threadSettings(from root: [String: Any]) -> ThreadSettings? {
         guard (root["type"] as? String) == "event_msg",
               let payload = root["payload"] as? [String: Any],

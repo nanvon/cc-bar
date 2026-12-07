@@ -3883,14 +3883,14 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(clamped.cacheCreation1hTokens, 100)
     }
 
-    func testCodexServiceTierTransitionsAndUnknownValue() {
+    func testCodexServiceTierTransitionsAndDefaultFallback() {
         let transitions = ["default", "priority", "default"].map {
             CodexJSONLScanner.speed(fromServiceTier: $0)
         }
 
         XCTAssertEqual(transitions, [.standard, .fast, .standard])
-        XCTAssertEqual(CodexJSONLScanner.speed(fromServiceTier: "future-tier"), .unknown)
-        XCTAssertEqual(CodexJSONLScanner.speed(fromServiceTier: nil), .unknown)
+        XCTAssertEqual(CodexJSONLScanner.speed(fromServiceTier: "future-tier"), .standard)
+        XCTAssertEqual(CodexJSONLScanner.speed(fromServiceTier: nil), .standard)
     }
 
     func testCodexThreadSettingsFixtureReadsNestedPriorityTier() throws {
@@ -3909,6 +3909,41 @@ final class QuotaParsingTests: XCTestCase {
 
         XCTAssertEqual(settings.model, "gpt-5.6-sol")
         XCTAssertEqual(settings.speed, .fast)
+
+        let omittedTier: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "thread_settings_applied",
+                "thread_settings": [
+                    "model": "trae-cn/kimi-k3.1-pro-max",
+                ],
+            ],
+        ]
+        XCTAssertEqual(CodexJSONLScanner.threadSettings(from: omittedTier)?.speed, .standard)
+
+        let nullTier: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "thread_settings_applied",
+                "thread_settings": [
+                    "model": "workbuddy/deepseek-v4.1-flash",
+                    "service_tier": NSNull(),
+                ],
+            ],
+        ]
+        XCTAssertEqual(CodexJSONLScanner.threadSettings(from: nullTier)?.speed, .standard)
+
+        let unknownTier: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "thread_settings_applied",
+                "thread_settings": [
+                    "model": "gpt-6.2-sol",
+                    "service_tier": "future-tier",
+                ],
+            ],
+        ]
+        XCTAssertEqual(CodexJSONLScanner.threadSettings(from: unknownTier)?.speed, .standard)
     }
 
     func testCodexIncrementalStateKeepsFastTierAndCumulativeSignature() throws {

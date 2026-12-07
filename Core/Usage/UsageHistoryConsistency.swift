@@ -474,14 +474,16 @@ nonisolated struct UsageMessageLedgerPayload: Sendable, Codable, Equatable {
 /// v4（Claude）：Claude 3p 按 Magpie 请求记录还原渠道与实际模型；重建一次修正现存日志的归属。
 /// v3（Codex）：子智能体消息打断的请求重新计时，读取 `cache_write_input_tokens`；重建一次修正现存日志。
 /// v4（Codex）：从 `item_completed`（`UserMessage`）提取对话标题，并识别无 `history_base` 的分页分段；重建一次补齐现存日志。
+/// v5（Codex）：`thread_settings_applied` 中非 `priority` / `fast` 的 `service_tier`（含缺省及未识别值）统一按 Standard，重建一次修正历史 unknown 档位。
+/// v4（Antigravity）：剥离 `-control` 后缀，映射编排器/worker 字符串别名与 M669，重建一次补齐缺价模型。
 nonisolated enum UsageStatsRules {
     static let versions: [UsageApp: Int] = [
         .claude: 4,
-        .codex: 4,
+        .codex: 5,
         .pi: 3,
         .opencode: 2,
         .dsh: 2,
-        .antigravity: 3,
+        .antigravity: 4,
     ]
 }
 

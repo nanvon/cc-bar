@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 4,
+  "revision": 5,
   "notes": [
     "价格单位为 USD / 百万 token，一律写成字符串，避免浮点误差。时间为 UTC 的 ISO 8601 时刻。",
     "每次修改都要把 revision 加 1；App 只采纳 revision 更大的远端文件。note 字段只作说明，不参与计价和指纹。",
@@ -88,6 +88,7 @@
       "glm-5.3": { "input": "1.4", "output": "4.4", "cacheRead": "0.26", "cacheCreation": "0", "note": "Z.ai 官方价，GLM-5.2 与 5.3 同价。缓存存储费官方限时免费，不入表。" },
       "glm-5.3-flash": { "input": "0.15", "output": "0.5", "cacheRead": "0.03", "cacheCreation": "0" },
       "glm-5.3-flashx": { "input": "0.37", "output": "1.25", "cacheRead": "0.075", "cacheCreation": "0" },
+      "glm-5.4": { "input": "1.4", "output": "4.4", "cacheRead": "0.26", "cacheCreation": "0", "note": "Z.ai 官方国际 API 价，与 GLM-5.3 同档。缓存存储费官方限时免费，不入表。" },
       "gpt-4o": { "input": "2.5", "output": "10", "cacheRead": "1.25", "cacheCreation": "0" },
       "gpt-4o-mini": { "input": "0.15", "output": "0.6", "cacheRead": "0.075", "cacheCreation": "0" },
       "gpt-5": { "input": "1.25", "output": "10", "cacheRead": "0.125", "cacheCreation": "0" },
