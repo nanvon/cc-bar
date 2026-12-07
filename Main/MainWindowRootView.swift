@@ -23,7 +23,16 @@ struct MainWindowRootView: View {
                 .tabItem { Label(tr("Settings", "设置"), systemImage: "gearshape") }
                 .tag(MainTab.settings)
         }
-        .frame(minWidth: 1040, minHeight: 520)
+        // 首帧：`TabView` 会用子视图的理想宽度排布再居中。只给 `minWidth` 时
+        // 内容比窗口宽几十 pt，两侧被裁（侧栏在左，表现为 `AGENT` / `VIEW`
+        // 左边缺一截），窗口尺寸变化后才恢复。显式把内容钉在可用宽度上。
+        .frame(
+            minWidth: 1040,
+            maxWidth: .infinity,
+            minHeight: 520,
+            maxHeight: .infinity,
+            alignment: .topLeading
+        )
         // 显式隐藏窗口工具栏背景，让两个页面的侧栏材质铺进标题栏。
         // 不写时由 SwiftUI 按内容推断，首次打开窗口推断不生效，标题栏会画成整条不透明白底。
         .toolbarBackground(.hidden, for: .windowToolbar)
