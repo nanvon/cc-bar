@@ -43,9 +43,13 @@ nonisolated enum AntigravityScanner {
     }
 
     /// 2.0 App、IDE、CLI 与迁移 / 备份目录。目录不存在时跳过。
+    ///
+    /// Orca 从 1.4.295 起用 `--app-data-dir` 把每个 agy 会话放进
+    /// `~/Library/Application Support/orca/agy-sessions/<slot>`。这里只加父目录，
+    /// 子目录在每轮扫描时展开，避免 cc-bar 启动后新建的 Orca 会话要重启才可见。
     static func defaultRoots() -> [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return [
+        let fixed = [
             ".gemini/antigravity",
             ".gemini/antigravity-cli",
             ".gemini/antigravity-ide",
@@ -53,6 +57,41 @@ nonisolated enum AntigravityScanner {
             ".gemini/antigravity-acp",
             ".config/antigravity",
         ].map { home.appendingPathComponent($0, isDirectory: true) }
+        return fixed + [orcaSessionsDirectory(home: home)]
+    }
+
+    static func orcaSessionsDirectory(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        home.appendingPathComponent(
+            "Library/Application Support/orca/agy-sessions", isDirectory: true
+        )
+    }
+
+    static func isOrcaSessionsDirectory(_ url: URL) -> Bool {
+        url.lastPathComponent == "agy-sessions"
+            && url.deletingLastPathComponent().lastPathComponent == "orca"
+    }
+
+    /// 把 Orca 的父目录展开成各会话数据根。子目录会在新对话启动时出现。
+    static func expandedRoots(_ roots: [URL]) -> [URL] {
+        var result = roots
+        var seen = Set(roots.map { $0.resolvingSymlinksInPath().path })
+        for root in roots where isOrcaSessionsDirectory(root) {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { continue }
+            for name in names.sorted() {
+                let url = root.appendingPathComponent(name, isDirectory: true)
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                      isDirectory.boolValue,
+                      FileManager.default.fileExists(
+                          atPath: url.appendingPathComponent("conversations").path
+                      ),
+                      seen.insert(url.resolvingSymlinksInPath().path).inserted else { continue }
+                result.append(url)
+            }
+        }
+        return result
     }
 
     static func conversationDirectories(roots: [URL]) -> [URL] {
@@ -64,14 +103,15 @@ nonisolated enum AntigravityScanner {
         roots: [URL],
         onProgress: ScanProgressCallback? = nil
     ) -> Result {
+        let scanRoots = expandedRoots(roots)
         let baseline = previous?.version == State.currentVersion ? previous : nil
         var state = baseline ?? State()
         var result = Result()
-        let files = conversationFiles(roots: roots)
+        let files = conversationFiles(roots: scanRoots)
 
-        var titles = loadTitles(roots: roots)
+        var titles = loadTitles(roots: scanRoots)
         for id in files.keys {
-            if let title = annotationTitle(id: id, roots: roots) { titles[id] = title }
+            if let title = annotationTitle(id: id, roots: scanRoots) { titles[id] = title }
         }
         let titleHashes = Dictionary(uniqueKeysWithValues: files.keys.map { id in
             (id, SHA256.hash(data: Data((titles[id] ?? "").utf8)).map { String(format: "%02x", $0) }.joined())

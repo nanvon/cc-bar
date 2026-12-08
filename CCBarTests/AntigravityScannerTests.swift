@@ -221,6 +221,46 @@ final class AntigravityScannerTests: XCTestCase {
         XCTAssertFalse(matcher.matches(app.appendingPathComponent("settings.json").path))
     }
 
+    func testOrcaSessionSlotsAreExpandedOnEveryScan() throws {
+        let sessions = root("orca/agy-sessions")
+        for (slot, id) in [("slot-a", "first"), ("slot-b", "second")] {
+            let slotRoot = sessions.appendingPathComponent(slot, isDirectory: true)
+            let db = try createDatabase(root: slotRoot, id: id)
+            insertGeneration(db, idx: 0, usage: PB.usage(input: 10, output: 5), time: baseTime)
+            sqlite3_close(db)
+        }
+
+        let result = AntigravityScanner.scan(previous: nil, roots: [sessions])
+        XCTAssertEqual(result.refreshedConversationIDs, ["first", "second"])
+        XCTAssertEqual(result.conversationSeeds.count, 2)
+        XCTAssertEqual(sum(result.entries, \.inputTokens), 20)
+        XCTAssertEqual(Set(result.conversationSeeds.map(\.sourcePath)).count, 2)
+    }
+
+    func testOrcaSessionsParentMarksNewSlotWritesAsChanged() {
+        let home = URL(fileURLWithPath: "/Users/tester", isDirectory: true)
+        let sessions = AntigravityScanner.orcaSessionsDirectory(home: home)
+        let roots = UsageScanRoots(
+            claudeRoot: home.appendingPathComponent(".claude/projects", isDirectory: true),
+            claudeConversationIndex: { ConversationTitleIndex.ClaudeIndex(titles: [:], projects: [:]) },
+            codexRoots: [],
+            codexTitles: { [:] },
+            piRoot: home.appendingPathComponent(".pi/agent/sessions", isDirectory: true),
+            opencodeDatabaseURL: home.appendingPathComponent(".local/share/opencode/opencode.db"),
+            dshRoot: home.appendingPathComponent(".dsh/sessions", isDirectory: true),
+            antigravityRoots: [sessions]
+        )
+        let matcher = UsageLogPathMatcher.standard(roots: roots)
+
+        XCTAssertTrue(matcher.matches(sessions.appendingPathComponent("new-slot", isDirectory: true).path))
+        XCTAssertTrue(matcher.matches(
+            sessions.appendingPathComponent("new-slot/conversations/conversation.db").path
+        ))
+        XCTAssertTrue(matcher.matches(
+            sessions.appendingPathComponent("new-slot/annotations/conversation.pbtxt").path
+        ))
+    }
+
     func testGUIAutomaticSummaryTitlesDoNotRequireCLIAndOnlyChangedTitleIsRescanned() throws {
         let app = root("antigravity")
         for id in ["gui-a", "gui-b"] {

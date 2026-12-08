@@ -66,6 +66,10 @@ nonisolated struct UsageLogPathMatcher: Sendable {
         if apps.contains(.dsh) { directories.append(contentsOf: roots.dshRoots) }
         let antigravityRoots = apps.contains(.antigravity) ? roots.antigravityRoots : []
         directories.append(contentsOf: antigravityRoots.map { $0.appendingPathComponent("annotations") })
+        // Orca 的 agy 会话根会随新对话出现：监听父目录本身，子目录里的写入都算变化。
+        directories.append(contentsOf: antigravityRoots.filter {
+            AntigravityScanner.isOrcaSessionsDirectory($0)
+        })
         // 只认数据库本体和 WAL；`-shm` 读者也会写，不代表有新数据。
         let database = roots.opencodeDatabaseURL
         var files = antigravityRoots.flatMap { root in
@@ -162,6 +166,8 @@ final class UsageLogWatcher {
             // Antigravity：`~/.gemini/antigravity*/conversations` 与 `~/.config/antigravity`。
             (.antigravity, ".gemini"),
             (.antigravity, ".config/antigravity"),
+            // Orca 的 agy 会话数据根，子目录按会话创建。
+            (.antigravity, "Library/Application Support/orca/agy-sessions"),
             // Magpie 的 agy 插件数据根。
             (.antigravity, ".local/state/magpie-agy-bridge/agy-home"),
         ]
