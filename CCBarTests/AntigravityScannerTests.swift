@@ -261,6 +261,69 @@ final class AntigravityScannerTests: XCTestCase {
         ))
     }
 
+    func testT3ProviderInstancesAndRuntimesAreExpandedOnEveryScan() throws {
+        let t3Root = root(".t3/userdata/providers/antigravity")
+        let firstRoot = t3Root.appendingPathComponent("instance-a/antigravity-acp", isDirectory: true)
+        let secondRoot = t3Root.appendingPathComponent("instance-b/antigravity-cli", isDirectory: true)
+        let db1 = try createDatabase(root: firstRoot, id: "t3-first")
+        insertGeneration(db1, idx: 0, usage: PB.usage(input: 15, output: 5), time: baseTime)
+        sqlite3_close(db1)
+        let db2 = try createDatabase(root: secondRoot, id: "t3-second")
+        insertGeneration(db2, idx: 0, usage: PB.usage(input: 25, output: 10), time: baseTime)
+        sqlite3_close(db2)
+
+        let summaryData = Data(PB.bytes(1, PB.text(1, "t3-first") + PB.bytes(2, PB.text(1, "T3 ACP 自动标题"))))
+        try summaryData.write(to: firstRoot.appendingPathComponent("jetbox_summaries_proto.pb"))
+        // 无 conversations 的配置目录应被忽略。
+        try FileManager.default.createDirectory(
+            at: t3Root.appendingPathComponent("instance-a/config", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+
+        let result = AntigravityScanner.scan(previous: nil, roots: [t3Root])
+        XCTAssertEqual(result.refreshedConversationIDs, ["t3-first", "t3-second"])
+        XCTAssertEqual(result.conversationSeeds.count, 2)
+        XCTAssertEqual(result.conversationSeeds.first { $0.id == "t3-first" }?.title, "T3 ACP 自动标题")
+        XCTAssertEqual(sum(result.entries, \.inputTokens), 40)
+        XCTAssertEqual(sum(result.entries, \.outputTokens), 15)
+    }
+
+    func testT3ProvidersParentMarksConversationAndSummaryWritesAndIgnoresNoise() {
+        let home = URL(fileURLWithPath: "/Users/tester", isDirectory: true)
+        let t3Root = AntigravityScanner.t3ProvidersDirectory(home: home)
+        let roots = UsageScanRoots(
+            claudeRoot: home.appendingPathComponent(".claude/projects", isDirectory: true),
+            claudeConversationIndex: { ConversationTitleIndex.ClaudeIndex(titles: [:], projects: [:]) },
+            codexRoots: [],
+            codexTitles: { [:] },
+            piRoot: home.appendingPathComponent(".pi/agent/sessions", isDirectory: true),
+            opencodeDatabaseURL: home.appendingPathComponent(".local/share/opencode/opencode.db"),
+            dshRoot: home.appendingPathComponent(".dsh/sessions", isDirectory: true),
+            antigravityRoots: [t3Root]
+        )
+        let matcher = UsageLogPathMatcher.standard(roots: roots)
+
+        for hit in [
+            "hash-a/antigravity-acp/conversations/conv.db",
+            "hash-a/antigravity-acp/conversations/conv.db-wal",
+            "hash-a/antigravity-acp/annotations/conv.pbtxt",
+            "hash-a/antigravity-acp/jetbox_summaries_proto.pb",
+            "hash-a/antigravity-acp/conversation_summaries.db-wal",
+            "hash-b/antigravity-cli/conversations",
+        ] {
+            XCTAssertTrue(matcher.matches(t3Root.appendingPathComponent(hit).path), hit)
+        }
+        for miss in [
+            "hash-a/antigravity-acp/conversations/conv.db-shm",
+            "hash-a/antigravity-acp/conversation_summaries.db-shm",
+            "hash-a/antigravity-acp/log/acp-server.log",
+            "hash-a/antigravity-acp/cache/onboarding.json",
+            "hash-a/t3-runtime-modes.json",
+        ] {
+            XCTAssertFalse(matcher.matches(t3Root.appendingPathComponent(miss).path), miss)
+        }
+    }
+
     func testGUIAutomaticSummaryTitlesDoNotRequireCLIAndOnlyChangedTitleIsRescanned() throws {
         let app = root("antigravity")
         for id in ["gui-a", "gui-b"] {

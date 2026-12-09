@@ -45,8 +45,10 @@ nonisolated enum AntigravityScanner {
     /// 2.0 App、IDE、CLI 与迁移 / 备份目录。目录不存在时跳过。
     ///
     /// Orca 从 1.4.295 起用 `--app-data-dir` 把每个 agy 会话放进
-    /// `~/Library/Application Support/orca/agy-sessions/<slot>`。这里只加父目录，
-    /// 子目录在每轮扫描时展开，避免 cc-bar 启动后新建的 Orca 会话要重启才可见。
+    /// `~/Library/Application Support/orca/agy-sessions/<slot>`；
+    /// T3 Code 把每个 agy Provider 实例放进
+    /// `~/.t3/userdata/providers/antigravity/<instance-hash>/<runtime>`（如 `antigravity-acp`）。
+    /// 这里只加父目录，子目录在每轮扫描时展开，避免 cc-bar 启动后新建的会话或实例要重启才可见。
     static func defaultRoots() -> [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let fixed = [
@@ -57,7 +59,10 @@ nonisolated enum AntigravityScanner {
             ".gemini/antigravity-acp",
             ".config/antigravity",
         ].map { home.appendingPathComponent($0, isDirectory: true) }
-        return fixed + [orcaSessionsDirectory(home: home)]
+        return fixed + [
+            orcaSessionsDirectory(home: home),
+            t3ProvidersDirectory(home: home),
+        ]
     }
 
     static func orcaSessionsDirectory(
@@ -68,30 +73,65 @@ nonisolated enum AntigravityScanner {
         )
     }
 
+    static func t3ProvidersDirectory(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        home.appendingPathComponent(
+            ".t3/userdata/providers/antigravity", isDirectory: true
+        )
+    }
+
     static func isOrcaSessionsDirectory(_ url: URL) -> Bool {
         url.lastPathComponent == "agy-sessions"
             && url.deletingLastPathComponent().lastPathComponent == "orca"
     }
 
-    /// 把 Orca 的父目录展开成各会话数据根。子目录会在新对话启动时出现。
+    static func isT3ProvidersDirectory(_ url: URL) -> Bool {
+        let providers = url.deletingLastPathComponent()
+        let userdata = providers.deletingLastPathComponent()
+        let t3 = userdata.deletingLastPathComponent()
+        return url.lastPathComponent == "antigravity"
+            && providers.lastPathComponent == "providers"
+            && userdata.lastPathComponent == "userdata"
+            && t3.lastPathComponent == ".t3"
+    }
+
+    /// 把 Orca / T3 Code 的父目录展开成实际的数据根。子目录会在新对话或新实例启动时出现。
     static func expandedRoots(_ roots: [URL]) -> [URL] {
         var result = roots
         var seen = Set(roots.map { $0.resolvingSymlinksInPath().path })
-        for root in roots where isOrcaSessionsDirectory(root) {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { continue }
-            for name in names.sorted() {
-                let url = root.appendingPathComponent(name, isDirectory: true)
-                var isDirectory: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-                      isDirectory.boolValue,
-                      FileManager.default.fileExists(
-                          atPath: url.appendingPathComponent("conversations").path
-                      ),
-                      seen.insert(url.resolvingSymlinksInPath().path).inserted else { continue }
-                result.append(url)
+        for root in roots {
+            if isOrcaSessionsDirectory(root) {
+                appendConversationRoots(in: root, remainingDepth: 1, to: &result, seen: &seen)
+            } else if isT3ProvidersDirectory(root) {
+                appendConversationRoots(in: root, remainingDepth: 2, to: &result, seen: &seen)
             }
         }
         return result
+    }
+
+    private static func appendConversationRoots(
+        in directory: URL,
+        remainingDepth: Int,
+        to result: inout [URL],
+        seen: inout Set<String>
+    ) {
+        guard remainingDepth > 0,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let fileManager = FileManager.default
+        for name in names.sorted() {
+            let url = directory.appendingPathComponent(name, isDirectory: true)
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { continue }
+            if fileManager.fileExists(atPath: url.appendingPathComponent("conversations").path) {
+                if seen.insert(url.resolvingSymlinksInPath().path).inserted {
+                    result.append(url)
+                }
+            } else if remainingDepth > 1 {
+                appendConversationRoots(in: url, remainingDepth: remainingDepth - 1, to: &result, seen: &seen)
+            }
+        }
     }
 
     static func conversationDirectories(roots: [URL]) -> [URL] {
@@ -209,15 +249,17 @@ nonisolated enum AntigravityScanner {
     private static func loadTitles(roots: [URL]) -> [String: String] {
         var titles: [String: String] = [:]
         for root in roots {
-            // GUI 自动标题：SummariesState 的 map<string, CascadeTrajectorySummary>。
-            let summary = root.appendingPathComponent("agyhub_summaries_proto.pb")
-            if let size = (try? FileManager.default.attributesOfItem(atPath: summary.path))?[.size] as? NSNumber,
-               size.intValue <= 32 * 1_048_576, let data = try? Data(contentsOf: summary),
-               let state = Proto.fields(Array(data)) {
-                for bytes in state.allBytes(1) {
-                    guard let entry = Proto.fields(bytes), let id = entry.text(1), titles[id] == nil,
-                          let title = ConversationTitleIndex.clean(entry.message(2)?.text(1)) else { continue }
-                    titles[id] = title
+            // GUI / ACP 自动标题：SummariesState 的 map<string, CascadeTrajectorySummary>。
+            for summaryName in ["agyhub_summaries_proto.pb", "jetbox_summaries_proto.pb"] {
+                let summary = root.appendingPathComponent(summaryName)
+                if let size = (try? FileManager.default.attributesOfItem(atPath: summary.path))?[.size] as? NSNumber,
+                   size.intValue <= 32 * 1_048_576, let data = try? Data(contentsOf: summary),
+                   let state = Proto.fields(Array(data)) {
+                    for bytes in state.allBytes(1) {
+                        guard let entry = Proto.fields(bytes), let id = entry.text(1), titles[id] == nil,
+                              let title = ConversationTitleIndex.clean(entry.message(2)?.text(1)) else { continue }
+                        titles[id] = title
+                    }
                 }
             }
             let url = root.appendingPathComponent("conversation_summaries.db", isDirectory: false)

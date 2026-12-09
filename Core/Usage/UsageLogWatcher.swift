@@ -48,12 +48,22 @@ private final class UsageLogChangeFlag: Sendable {
 /// （设置、缓存、shell 快照、锁文件等）。尤其 SQLite 只读打开 `opencode.db` 也会改写同目录的
 /// `-shm`：不过滤的话，CCBar 自己的每次扫描都会让下一轮门控放行，门控形同虚设。
 nonisolated struct UsageLogPathMatcher: Sendable {
+    /// Antigravity 标题摘要文件（包含 `-wal`）。
+    private static let antigravitySummaryFileNames: Set<String> = [
+        "agyhub_summaries_proto.pb",
+        "jetbox_summaries_proto.pb",
+        "conversation_summaries.db",
+        "conversation_summaries.db-wal",
+    ]
+
     /// 日志目录：路径等于它或位于其下即命中。
     let directories: [String]
     /// 精确文件路径。
     let files: Set<String>
     /// SQLite 库所在目录（Antigravity 每个对话一个库）：其下除 `-shm` 外的写入都算变化。
     var databaseDirectories: [String] = []
+    /// 动态扩展的 Antigravity 父目录（如 T3 Code）：其下仅放行 conversations/annotations/摘要库，过滤 log、cache 与 `-shm`。
+    var dynamicAntigravityParents: [String] = []
 
     static func standard(
         roots: UsageScanRoots = .production,
@@ -70,11 +80,11 @@ nonisolated struct UsageLogPathMatcher: Sendable {
         directories.append(contentsOf: antigravityRoots.filter {
             AntigravityScanner.isOrcaSessionsDirectory($0)
         })
+        let t3Parents = antigravityRoots.filter { AntigravityScanner.isT3ProvidersDirectory($0) }
         // 只认数据库本体和 WAL；`-shm` 读者也会写，不代表有新数据。
         let database = roots.opencodeDatabaseURL
         var files = antigravityRoots.flatMap { root in
-            ["agyhub_summaries_proto.pb", "conversation_summaries.db", "conversation_summaries.db-wal"]
-                .map { root.appendingPathComponent($0) }
+            antigravitySummaryFileNames.map { root.appendingPathComponent($0) }
         }
         if apps.contains(.opencode) {
             files.append(database)
@@ -89,13 +99,28 @@ nonisolated struct UsageLogPathMatcher: Sendable {
         return UsageLogPathMatcher(
             directories: variants(directories),
             files: Set(variants(files)),
-            databaseDirectories: variants(AntigravityScanner.conversationDirectories(roots: antigravityRoots + bridgeRoots))
+            databaseDirectories: variants(AntigravityScanner.conversationDirectories(roots: antigravityRoots + bridgeRoots)),
+            dynamicAntigravityParents: variants(t3Parents)
         )
     }
 
     func matches(_ path: String) -> Bool {
         if files.contains(path) { return true }
         if !path.hasSuffix("-shm"), databaseDirectories.contains(where: { path.hasPrefix($0 + "/") }) {
+            return true
+        }
+        if !path.hasSuffix("-shm"), dynamicAntigravityParents.contains(where: { parent in
+            guard path.hasPrefix(parent + "/") else { return false }
+            let relative = String(path.dropFirst(parent.count + 1))
+            if relative == "conversations" || relative.hasSuffix("/conversations") || relative.contains("/conversations/") {
+                return true
+            }
+            if relative == "annotations" || relative.hasSuffix("/annotations") || relative.contains("/annotations/") {
+                return true
+            }
+            let fileName = (relative as NSString).lastPathComponent
+            return Self.antigravitySummaryFileNames.contains(fileName)
+        }) {
             return true
         }
         return directories.contains { path == $0 || path.hasPrefix($0 + "/") }
@@ -168,6 +193,8 @@ final class UsageLogWatcher {
             (.antigravity, ".config/antigravity"),
             // Orca 的 agy 会话数据根，子目录按会话创建。
             (.antigravity, "Library/Application Support/orca/agy-sessions"),
+            // T3 Code 的 agy Provider 数据根，按实例哈希和运行时目录展开。
+            (.antigravity, ".t3/userdata/providers/antigravity"),
             // Magpie 的 agy 插件数据根。
             (.antigravity, ".local/state/magpie-agy-bridge/agy-home"),
         ]

@@ -286,9 +286,13 @@ struct SettingsServicesView: View {
             hasRecords = directoryExists(".dsh/sessions") || directoryExists(".ds-bot/sessions")
             installed = exists(".dsh") || exists(".ds-bot")
         case .antigravity:
-            let roots = [".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-ide"]
-            hasRecords = roots.contains { directoryExists("\($0)/conversations") }
-            installed = roots.contains { exists($0) }
+            let expanded = AntigravityScanner.expandedRoots(AntigravityScanner.defaultRoots())
+            hasRecords = expanded.contains {
+                var isDir: ObjCBool = false
+                return fileManager.fileExists(atPath: $0.appendingPathComponent("conversations").path, isDirectory: &isDir)
+                    && isDir.boolValue
+            }
+            installed = expanded.contains { fileManager.fileExists(atPath: $0.path) }
         case .cursor:
             return .missing
         }
