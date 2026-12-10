@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 5,
+  "revision": 6,
   "notes": [
     "价格单位为 USD / 百万 token，一律写成字符串，避免浮点误差。时间为 UTC 的 ISO 8601 时刻。",
     "每次修改都要把 revision 加 1；App 只采纳 revision 更大的远端文件。note 字段只作说明，不参与计价和指纹。",
@@ -65,10 +65,15 @@
       "deepseek-v3.2": { "input": "0.28", "output": "0.42", "cacheRead": "0.028", "cacheCreation": "0" },
       "deepseek-v4-flash": { "input": "0.14", "output": "0.28", "cacheRead": "0.0028", "cacheCreation": "0" },
       "deepseek-v4-flash-fast": { "input": "0.28", "output": "0.56", "cacheRead": "0.07", "cacheCreation": "0" },
+      "deepseek-v4-flash-official": { "input": "0.14", "output": "0.28", "cacheRead": "0.0028", "cacheCreation": "0", "note": "Trae 渠道对官方 DeepSeek-V4-Flash 的标识，与 deepseek-v4-flash 同价，写成重复行。" },
       "deepseek-v4-flash-vision-exp": { "input": "0.14", "output": "0.28", "cacheRead": "0.0028", "cacheCreation": "0" },
       "deepseek-v4-pro": { "input": "0.435", "output": "0.87", "cacheRead": "0.003625", "cacheCreation": "0", "note": "最早时段基础价（官方 CNY 按 1 USD ≈ 7.14 折算），2026-08-16 起的官方价见 timedPrices。Anthropic 兼容端点的 input 不含 cache_read。" },
+      "deepseek-v4-pro-official": { "input": "0.435", "output": "0.87", "cacheRead": "0.003625", "cacheCreation": "0", "note": "Trae 渠道对官方 DeepSeek-V4-Pro 的标识，与 deepseek-v4-pro 同价（含 timedPrices），写成重复行。" },
       "deepseek-v4.1-flash": { "input": "0.14", "output": "0.28", "cacheRead": "0.0028", "cacheCreation": "0" },
       "deepseek-v4.1-flash-fast": { "input": "0.32", "output": "1.16", "cacheRead": "0.032", "cacheCreation": "0", "note": "*-fast 变体只有 Command Code 在售，价取其定价页；分时计价按高峰价单行入表，不进 timedPrices。" },
+      "doubao-seed-2.1-pro": { "input": "0.8403", "output": "4.2017", "cacheRead": "0.1681", "cacheCreation": "0", "note": "火山方舟在线推理价 ¥6 / ¥30、缓存命中 ¥1.2（输入 0–1024K 单档），按 1 USD ≈ 7.14 CNY 折算。缓存存储按小时计费，不入表。" },
+      "doubao-seed-2.1-turbo": { "input": "0.4202", "output": "2.1008", "cacheRead": "0.084", "cacheCreation": "0", "note": "火山方舟在线推理价 ¥3 / ¥15、缓存命中 ¥0.6，按 1 USD ≈ 7.14 CNY 折算。缓存存储按小时计费，不入表。" },
+      "doubao-seed-evolving": { "input": "0.8403", "output": "4.2017", "cacheRead": "0.1681", "cacheCreation": "0", "note": "火山方舟在线推理价与 Doubao-Seed-2.1-pro 相同（¥6 / ¥30、缓存命中 ¥1.2），按 1 USD ≈ 7.14 CNY 折算。" },
       "gemini-2.5-flash": { "input": "0.3", "output": "2.5", "cacheRead": "0.03", "cacheCreation": "0" },
       "gemini-2.5-flash-lite": { "input": "0.1", "output": "0.4", "cacheRead": "0.01", "cacheCreation": "0" },
       "gemini-2.5-pro": { "input": "1.25", "output": "10", "cacheRead": "0.125", "cacheCreation": "0", "note": "完整输入超过 200K 时整次请求按长上下文价，见 contextTiers。" },
@@ -84,11 +89,14 @@
       "gemini-4-carbon": { "input": "2", "output": "10", "cacheRead": "0.1", "cacheCreation": "0", "note": "2026-11-10 发布，与 Argon 同价：促销价到 2026-11-30，2026-12-01 起的原价见 timedPrices。仅隐式缓存。" },
       "gemini-4-hydrogen": { "input": "1.5", "output": "7.5", "cacheRead": "0.075", "cacheCreation": "0", "note": "2026-11-12 发布，固定价，无促销。仅隐式缓存。" },
       "gemini-4-neon": { "input": "3", "output": "15", "cacheRead": "0.15", "cacheCreation": "0", "note": "2026-11-18 GA 发布（Gemini API changelog）：Standard $3 / $15、隐式缓存 $0.15；1M 上下文，无分档。来源 https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon" },
+      "glm-5": { "input": "1", "output": "3.2", "cacheRead": "0.2", "cacheCreation": "0", "note": "Z.ai 官方国际 API 价。缓存存储费官方限时免费，不入表。" },
+      "glm-5.1": { "input": "1.4", "output": "4.4", "cacheRead": "0.26", "cacheCreation": "0", "note": "Z.ai 官方国际 API 价，与 GLM-5.2 同档。" },
       "glm-5.2": { "input": "1.4", "output": "4.4", "cacheRead": "0.26", "cacheCreation": "0" },
       "glm-5.3": { "input": "1.4", "output": "4.4", "cacheRead": "0.26", "cacheCreation": "0", "note": "Z.ai 官方价，GLM-5.2 与 5.3 同价。缓存存储费官方限时免费，不入表。" },
       "glm-5.3-flash": { "input": "0.15", "output": "0.5", "cacheRead": "0.03", "cacheCreation": "0" },
       "glm-5.3-flashx": { "input": "0.37", "output": "1.25", "cacheRead": "0.075", "cacheCreation": "0" },
       "glm-5.4": { "input": "1.4", "output": "4.4", "cacheRead": "0.26", "cacheCreation": "0", "note": "Z.ai 官方国际 API 价，与 GLM-5.3 同档。缓存存储费官方限时免费，不入表。" },
+      "glm-5v-turbo": { "input": "1.2", "output": "4", "cacheRead": "0.24", "cacheCreation": "0", "note": "Z.ai 视觉模型价（OpenRouter 上 Z.ai 渠道同价）。" },
       "gpt-4o": { "input": "2.5", "output": "10", "cacheRead": "1.25", "cacheCreation": "0" },
       "gpt-4o-mini": { "input": "0.15", "output": "0.6", "cacheRead": "0.075", "cacheCreation": "0" },
       "gpt-5": { "input": "1.25", "output": "10", "cacheRead": "0.125", "cacheCreation": "0" },
@@ -135,6 +143,7 @@
       "minimax-m2.7-highspeed": { "input": "0.6", "output": "2.4", "cacheRead": "0.06", "cacheCreation": "0.375" },
       "minimax-m3": { "input": "0.3", "output": "1.2", "cacheRead": "0.06", "cacheCreation": "0", "note": "永久五折后的实付价。官方另有 >512K 的 2 倍档，Command Code 两档都按短上下文价，这里保持短上下文价。" },
       "minimax-m3.1-flash": { "input": "0.15", "output": "0.6", "cacheRead": "0.015", "cacheCreation": "0", "note": "固定价，官方未列缓存写入费。" },
+      "minimax-m4": { "input": "0.8", "output": "3.1", "cacheRead": "0.05", "cacheCreation": "0", "note": "官方价（2026-12-03 上线），1M 上下文单档；官方未列缓存写入费。" },
       "mimo-v2.6-flash": { "input": "0.14", "output": "0.28", "cacheRead": "0.0028", "cacheCreation": "0", "note": "小米 MiMo 海外美元价；缓存写入官方限时免费。mimo-v2.5 系列已于 2026-10-21 弃用，官方不再列价。" },
       "mimo-v2.6-pro": { "input": "0.435", "output": "0.87", "cacheRead": "0.0036", "cacheCreation": "0" },
       "mimo-v2.6-pro-ultraspeed": { "input": "4.35", "output": "8.7", "cacheRead": "0.036", "cacheCreation": "0" },
@@ -150,11 +159,15 @@
       "o3": { "input": "2", "output": "8", "cacheRead": "1", "cacheCreation": "0" },
       "o3-mini": { "input": "1.1", "output": "4.4", "cacheRead": "0.55", "cacheCreation": "0" },
       "o4-mini": { "input": "1.1", "output": "4.4", "cacheRead": "0.55", "cacheCreation": "0" },
+      "qwen-3.7-plus": { "input": "0.4", "output": "1.6", "cacheRead": "0.04", "cacheCreation": "0.5", "note": "Trae 渠道对 qwen3.7-plus 的写法，与之同价（含 contextTiers），写成重复行。" },
       "qwen3.7-flash": { "input": "0.1", "output": "0.4", "cacheRead": "0.01", "cacheCreation": "0.125", "note": "官方三档（≤32K / ≤256K / ≤1M）；规则只能表达两档，短档取 32K–256K 价，≤32K 请求会偏高。" },
       "qwen3.7-max": { "input": "2.5", "output": "7.5", "cacheRead": "0.25", "cacheCreation": "3.125" },
       "qwen3.7-plus": { "input": "0.4", "output": "1.6", "cacheRead": "0.04", "cacheCreation": "0.5", "note": "官方标注限时八折，无截止日。输入超过 256K 按长上下文价，见 contextTiers。" },
       "qwen3.8-flash": { "input": "0.15", "output": "0.47", "cacheRead": "0.015", "cacheCreation": "0.1875" },
-      "qwen3.8-max": { "input": "2", "output": "6", "cacheRead": "0.2", "cacheCreation": "2.5", "note": "通义国际站（新加坡）价。缓存命中按输入价 10%、显式缓存创建按 125%。" }
+      "qwen3.8-max": { "input": "2", "output": "6", "cacheRead": "0.2", "cacheCreation": "2.5", "note": "通义国际站（新加坡）价。缓存命中按输入价 10%、显式缓存创建按 125%。" },
+      "qwen4-max": { "input": "1.5", "output": "4.5", "cacheRead": "0.075", "cacheCreation": "1.875", "note": "通义国际站（新加坡）价，输入 ≤1M 单档，思考与非思考同价。隐式缓存命中 $0.075，显式缓存创建按输入价 125%。" },
+      "step-5": { "input": "1", "output": "2.7", "cacheRead": "0.05", "cacheCreation": "0", "note": "阶跃星辰国际站美元价，与 Step 5 Preview 同价。" },
+      "step-5-preview": { "input": "1", "output": "2.7", "cacheRead": "0.05", "cacheCreation": "0" }
     },
     "contextTiers": {
       "claude-haiku-5-5": {
@@ -304,6 +317,11 @@
         "short": { "input": "0.1", "output": "0.5", "cacheRead": "0.004", "cacheCreation": "0" },
         "long": { "input": "0.3", "output": "1.5", "cacheRead": "0.012", "cacheCreation": "0" }
       },
+      "qwen-3.7-plus": {
+        "threshold": 256000,
+        "short": { "input": "0.4", "output": "1.6", "cacheRead": "0.04", "cacheCreation": "0.5" },
+        "long": { "input": "1.2", "output": "4.8", "cacheRead": "0.12", "cacheCreation": "1.5" }
+      },
       "qwen3.7-flash": {
         "threshold": 256000,
         "short": { "input": "0.1", "output": "0.4", "cacheRead": "0.01", "cacheCreation": "0.125" },
@@ -366,12 +384,19 @@
         { "from": "2026-08-16T16:00:00Z", "input": "0.44", "output": "1.32", "cacheRead": "0.014", "cacheCreation": "0", "note": "2026-08-16 16:00 UTC 起改为峰谷价，两段都取高峰价，金额是估算上界。cacheCreation 官方未收。" },
         { "from": "2026-09-10T04:00:00Z", "input": "0.3", "output": "1.2", "cacheRead": "0.006", "cacheCreation": "0", "note": "2026-09-10 04:00 UTC 起降价。" }
       ],
+      "deepseek-v4-flash-official": [
+        { "from": "2026-08-16T16:00:00Z", "input": "0.44", "output": "1.32", "cacheRead": "0.014", "cacheCreation": "0", "note": "与 deepseek-v4-flash 相同。" },
+        { "from": "2026-09-10T04:00:00Z", "input": "0.3", "output": "1.2", "cacheRead": "0.006", "cacheCreation": "0", "note": "2026-09-10 04:00 UTC 起降价。" }
+      ],
       "deepseek-v4-flash-vision-exp": [
         { "from": "2026-08-16T16:00:00Z", "input": "0.44", "output": "1.32", "cacheRead": "0.014", "cacheCreation": "0", "note": "2026-08-16 16:00 UTC 起改为峰谷价，两段都取高峰价，金额是估算上界。cacheCreation 官方未收。" },
         { "from": "2026-09-10T04:00:00Z", "input": "0.3", "output": "1.2", "cacheRead": "0.006", "cacheCreation": "0", "note": "2026-09-10 04:00 UTC 起降价。" }
       ],
       "deepseek-v4-pro": [
         { "from": "2026-08-16T16:00:00Z", "input": "1.32", "output": "3.96", "cacheRead": "0.044", "cacheCreation": "0", "note": "官方 2026-08-16 起即为该价，此后未调整。" }
+      ],
+      "deepseek-v4-pro-official": [
+        { "from": "2026-08-16T16:00:00Z", "input": "1.32", "output": "3.96", "cacheRead": "0.044", "cacheCreation": "0", "note": "与 deepseek-v4-pro 相同。" }
       ],
       "deepseek-v4.1-flash": [
         { "from": "2026-08-16T16:00:00Z", "input": "0.44", "output": "1.32", "cacheRead": "0.014", "cacheCreation": "0", "note": "2026-08-16 16:00 UTC 起改为峰谷价，两段都取高峰价，金额是估算上界。cacheCreation 官方未收。" },
