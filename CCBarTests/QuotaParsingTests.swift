@@ -102,22 +102,23 @@ final class QuotaParsingTests: XCTestCase {
         )
         let snap = fetched.snapshot
 
-        // 主条 = Gemini 5h（未用，100%），标签 Gemini 5H
+        // 主条 = Gemini 5h（未用，100%），标签 Gemini 5H；用量为 0 时清空服务端占位重置时间
         XCTAssertEqual(snap.primaryLimit?.kind, .fiveHour)
         XCTAssertEqual(snap.primaryLimit?.displayName, "Gemini 5H")
         XCTAssertEqual(snap.primaryWindow?.usedPercent ?? 0, 0, accuracy: 0.01)
-        XCTAssertNotNil(snap.primaryWindow?.resetsAt)
+        XCTAssertNil(snap.primaryWindow?.resetsAt)
         // 副条 = Gemini 周（15.6% 已用），标签 Gemini WK
         XCTAssertEqual(snap.secondaryLimit?.kind, .weekly)
         XCTAssertEqual(snap.secondaryLimit?.displayName, "Gemini WK")
         XCTAssertEqual(snap.secondaryWindow?.usedPercent ?? 0, 15.6, accuracy: 0.1)
         XCTAssertEqual(snap.secondaryWindow?.windowSeconds, 7 * 24 * 3600)
         XCTAssertNotNil(snap.secondaryWindow?.resetsAt)
-        // 辅助两行 = Claude 5H + Claude WK（33.8% 已用）
+        // 辅助两行 = Claude 5H（未用，100%）+ Claude WK（33.8% 已用）
         XCTAssertEqual(snap.auxiliaryLimits.count, 2)
         XCTAssertEqual(snap.auxiliaryLimits[0].displayName, "Claude 5H")
         XCTAssertEqual(snap.auxiliaryLimits[0].kind, .fiveHour)
         XCTAssertEqual(snap.auxiliaryLimits[0].window.usedPercent ?? 0, 0, accuracy: 0.01)
+        XCTAssertNil(snap.auxiliaryLimits[0].window.resetsAt)
         XCTAssertEqual(snap.auxiliaryLimits[1].displayName, "Claude WK")
         XCTAssertEqual(snap.auxiliaryLimits[1].kind, .weekly)
         XCTAssertEqual(snap.auxiliaryLimits[1].window.usedPercent ?? 0, 33.8, accuracy: 0.1)
@@ -509,19 +510,20 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertNil(fetched.snapshot.primaryWindow?.resetsAt)
     }
 
-    /// 窗口未开始时服务端返回「请求时刻 + 窗口时长」的占位 resetTime：解析时清空，
-    /// 刷新合并时也不沿用旧快照里的占位值；已有用量的窗口保留服务端重置时间。
+    /// 窗口未开始时服务端仍可能返回占位 resetTime（包括「请求时刻 + 窗口时长」和旧周期结束后过渡期内的
+    /// 「旧重置时刻 + 窗口时长」）：只要用量为 0，解析时统一清空，刷新合并时也不沿用旧快照里的占位值；
+    /// 已有用量的窗口保留服务端重置时间。
     func testAntigravityClearsPlaceholderResetForUnstartedWindow() throws {
         let fetchedAt = Date(timeIntervalSince1970: 1_750_000_000)
         let iso = ISO8601DateFormatter()
-        func groups(fiveHourReset: Date, weeklyRemaining: Double) -> [[String: Any]] {
+        func groups(fiveHourRemaining: Double = 1.0, fiveHourReset: Date, weeklyRemaining: Double) -> [[String: Any]] {
             [[
                 "displayName": "Gemini Models",
                 "buckets": [
                     [
                         "bucketId": "gemini-5h",
                         "window": "5h",
-                        "remainingFraction": 1.0,
+                        "remainingFraction": fiveHourRemaining,
                         "resetTime": iso.string(from: fiveHourReset),
                     ],
                     [
@@ -547,23 +549,39 @@ final class QuotaParsingTests: XCTestCase {
         ).snapshot
         XCTAssertNil(unusedWeekly.secondaryWindow?.resetsAt)
 
-        let lockedReset = fetchedAt.addingTimeInterval(3 * 3600)
-        let notPlaceholder = AntigravityQuotaClient.parse(
-            root: ["groups": groups(fiveHourReset: lockedReset, weeklyRemaining: 0.8)],
+        // 旧周期刚结束的过渡期内，服务端在 100% 剩余时仍返回「旧重置时刻 + 5h」（差值大于 120s）：同样应清空。
+        let rolloverReset = fetchedAt.addingTimeInterval(5 * 3600 - 216)
+        let unusedRollover = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourRemaining: 1.0, fiveHourReset: rolloverReset, weeklyRemaining: 0.8)],
+            fetchedAt: fetchedAt
+        ).snapshot
+        XCTAssertNil(unusedRollover.primaryWindow?.resetsAt)
+
+        // 已有实际消耗时，保留服务端返回的重置时间。
+        let usedRollover = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourRemaining: 0.98, fiveHourReset: rolloverReset, weeklyRemaining: 0.8)],
             fetchedAt: fetchedAt
         ).snapshot
         XCTAssertEqual(
-            try XCTUnwrap(notPlaceholder.primaryWindow?.resetsAt).timeIntervalSince1970,
-            lockedReset.timeIntervalSince1970,
+            try XCTUnwrap(usedRollover.primaryWindow?.resetsAt).timeIntervalSince1970,
+            rolloverReset.timeIntervalSince1970,
             accuracy: 1
         )
 
-        let cachedPlaceholder = AntigravityQuotaClient.parse(
-            root: ["groups": groups(fiveHourReset: fetchedAt.addingTimeInterval(5 * 3600 - 6), weeklyRemaining: 0.8)],
+        // 旧版缓存中即使曾把未用窗口带上了未来的重置时间，新快照合并时也不得带回。
+        let legacyCached = QuotaSnapshot(
+            app: .antigravity,
+            primaryLimit: QuotaLimit(
+                id: "gemini-5h",
+                kind: .fiveHour,
+                displayName: "Gemini 5H",
+                window: QuotaWindow(usedPercent: 0, resetsAt: rolloverReset, windowSeconds: 5 * 3600),
+                isActive: nil
+            ),
+            secondaryLimit: fresh.secondaryLimit,
             fetchedAt: fetchedAt.addingTimeInterval(-300)
-        ).snapshot
-        XCTAssertNotNil(cachedPlaceholder.primaryWindow?.resetsAt)
-        XCTAssertNil(fresh.preservingFutureResetDates(from: cachedPlaceholder, now: fetchedAt).primaryWindow?.resetsAt)
+        )
+        XCTAssertNil(fresh.preservingFutureResetDates(from: legacyCached, now: fetchedAt).primaryWindow?.resetsAt)
     }
 
     /// Free 账号真实响应：第三方（Claude/GPT）模型与 Gemini 模型各有 5h 轮换 reset，
