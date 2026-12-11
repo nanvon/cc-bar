@@ -407,10 +407,12 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
             carryingReset(for: $0, previousByID: previousByID, now: now) ?? $0
         }
         // Gemini 窗口单独保活
-        if next.geminiWindow?.resetsAt == nil, let prev = previous.geminiWindow, let reset = prev.resetsAt, reset > now {
+        if next.geminiWindow?.resetsAt == nil, !isUnstartedWindow(next.geminiWindow),
+           let prev = previous.geminiWindow, let reset = prev.resetsAt, reset > now {
             next.geminiWindow?.resetsAt = reset
         }
-        if next.geminiWeekly?.resetsAt == nil, let prev = previous.geminiWeekly, let reset = prev.resetsAt, reset > now {
+        if next.geminiWeekly?.resetsAt == nil, !isUnstartedWindow(next.geminiWeekly),
+           let prev = previous.geminiWeekly, let reset = prev.resetsAt, reset > now {
             next.geminiWeekly?.resetsAt = reset
         }
         return next
@@ -428,6 +430,7 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
         now: Date
     ) -> QuotaLimit? {
         guard var limit, limit.window.resetsAt == nil,
+              !isUnstartedWindow(limit.window),
               let previous = previousByID[limit.id],
               previous.kind == limit.kind,
               let reset = previous.window.resetsAt,
@@ -435,6 +438,13 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
         else { return limit }
         limit.window.resetsAt = reset
         return limit
+    }
+
+    /// Antigravity 用量为 0 且没有重置时间，表示窗口尚未开始（解析时已清掉服务端的占位重置时间）。
+    /// 不能沿用上一份快照的重置时间，否则旧占位值会被带回，界面继续显示倒计时。
+    private func isUnstartedWindow(_ window: QuotaWindow?) -> Bool {
+        guard app == .antigravity, let window else { return false }
+        return window.usedPercent == 0 && window.resetsAt == nil
     }
 
     private enum CodingKeys: String, CodingKey {

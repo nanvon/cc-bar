@@ -509,6 +509,63 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertNil(fetched.snapshot.primaryWindow?.resetsAt)
     }
 
+    /// 窗口未开始时服务端返回「请求时刻 + 窗口时长」的占位 resetTime：解析时清空，
+    /// 刷新合并时也不沿用旧快照里的占位值；已有用量的窗口保留服务端重置时间。
+    func testAntigravityClearsPlaceholderResetForUnstartedWindow() throws {
+        let fetchedAt = Date(timeIntervalSince1970: 1_750_000_000)
+        let iso = ISO8601DateFormatter()
+        func groups(fiveHourReset: Date, weeklyRemaining: Double) -> [[String: Any]] {
+            [[
+                "displayName": "Gemini Models",
+                "buckets": [
+                    [
+                        "bucketId": "gemini-5h",
+                        "window": "5h",
+                        "remainingFraction": 1.0,
+                        "resetTime": iso.string(from: fiveHourReset),
+                    ],
+                    [
+                        "bucketId": "gemini-weekly",
+                        "window": "weekly",
+                        "remainingFraction": weeklyRemaining,
+                        "resetTime": iso.string(from: fetchedAt.addingTimeInterval(7 * 24 * 3600 - 6)),
+                    ],
+                ],
+            ]]
+        }
+
+        let fresh = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourReset: fetchedAt.addingTimeInterval(5 * 3600 - 6), weeklyRemaining: 0.8)],
+            fetchedAt: fetchedAt
+        ).snapshot
+        XCTAssertNil(fresh.primaryWindow?.resetsAt)
+        XCTAssertNotNil(fresh.secondaryWindow?.resetsAt)
+
+        let unusedWeekly = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourReset: fetchedAt.addingTimeInterval(5 * 3600 - 6), weeklyRemaining: 1.0)],
+            fetchedAt: fetchedAt
+        ).snapshot
+        XCTAssertNil(unusedWeekly.secondaryWindow?.resetsAt)
+
+        let lockedReset = fetchedAt.addingTimeInterval(3 * 3600)
+        let notPlaceholder = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourReset: lockedReset, weeklyRemaining: 0.8)],
+            fetchedAt: fetchedAt
+        ).snapshot
+        XCTAssertEqual(
+            try XCTUnwrap(notPlaceholder.primaryWindow?.resetsAt).timeIntervalSince1970,
+            lockedReset.timeIntervalSince1970,
+            accuracy: 1
+        )
+
+        let cachedPlaceholder = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourReset: fetchedAt.addingTimeInterval(5 * 3600 - 6), weeklyRemaining: 0.8)],
+            fetchedAt: fetchedAt.addingTimeInterval(-300)
+        ).snapshot
+        XCTAssertNotNil(cachedPlaceholder.primaryWindow?.resetsAt)
+        XCTAssertNil(fresh.preservingFutureResetDates(from: cachedPlaceholder, now: fetchedAt).primaryWindow?.resetsAt)
+    }
+
     /// Free 账号真实响应：第三方（Claude/GPT）模型与 Gemini 模型各有 5h 轮换 reset，
     /// 内部桶（chat_/tab_ 等无 reset、remaining=1）不代表额度窗口。
     func testAntigravityRetrieveUserQuotaBucketsClassifiesThirdPartyAndGemini() {

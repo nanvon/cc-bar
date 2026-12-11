@@ -427,6 +427,15 @@ nonisolated enum AntigravityQuotaClient {
             }
         }
 
+        fiveHour = clearingPlaceholderReset(fiveHour, fetchedAt: fetchedAt)
+        weekly = clearingPlaceholderReset(weekly, fetchedAt: fetchedAt)
+        geminiWindow = clearingPlaceholderReset(geminiWindow, fetchedAt: fetchedAt)
+        geminiWeekly = clearingPlaceholderReset(geminiWeekly, fetchedAt: fetchedAt)
+        argonWeekly = clearingPlaceholderReset(argonWeekly, fetchedAt: fetchedAt)
+        carbonWeekly = clearingPlaceholderReset(carbonWeekly, fetchedAt: fetchedAt)
+        claude5h = clearingPlaceholderReset(claude5h, fetchedAt: fetchedAt)
+        claudeWeekly = clearingPlaceholderReset(claudeWeekly, fetchedAt: fetchedAt)
+
         let primaryLimit: QuotaLimit?
         let secondaryLimit: QuotaLimit?
         let auxiliaryLimits: [QuotaLimit]
@@ -605,6 +614,21 @@ nonisolated enum AntigravityQuotaClient {
     }
 
     // MARK: - Helpers
+
+    /// 窗口在首次使用后才开始计时。未开始时服务端仍返回 `resetTime = 请求时刻 + 窗口时长`，
+    /// 每次刷新都会顺延，不是真实的重置时间。用量为 0 且重置时间约等于「抓取时刻 + 窗口时长」时
+    /// 视为占位值并清空，界面据此显示「尚未使用」。容差覆盖 CLI 最长 30 秒的执行耗时。
+    private static let placeholderResetTolerance: TimeInterval = 120
+
+    private static func clearingPlaceholderReset(_ window: QuotaWindow?, fetchedAt: Date) -> QuotaWindow? {
+        guard var window, window.usedPercent == 0,
+              let reset = window.resetsAt,
+              let seconds = window.windowSeconds, seconds > 0,
+              abs(reset.timeIntervalSince(fetchedAt) - TimeInterval(seconds)) <= placeholderResetTolerance
+        else { return window }
+        window.resetsAt = nil
+        return window
+    }
 
     private static func remainingFraction(in bucket: [String: Any]) -> Double? {
         if let v = bucket["remainingFraction"] as? Double { return v }
