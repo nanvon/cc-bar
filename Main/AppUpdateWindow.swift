@@ -94,9 +94,9 @@ struct AppUpdateWindow: View {
             if let value = updater.downloadProgress { ProgressView(value: value) }
             else { ProgressView().progressViewStyle(.linear) }
             HStack {
-                Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: updater.downloadedBytes), countStyle: .file))
+                Text(formatBytes(updater.downloadedBytes))
                 if updater.expectedBytes > 0 {
-                    Text("/ \(ByteCountFormatter.string(fromByteCount: Int64(clamping: updater.expectedBytes), countStyle: .file))")
+                    Text("/ \(formatBytes(updater.expectedBytes))")
                     Spacer()
                     Text("\(Int((updater.downloadProgress ?? 0) * 100))%")
                 }
@@ -108,6 +108,12 @@ struct AppUpdateWindow: View {
                 Text(updater.statusText ?? "").font(.callout).foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// 避免英文 Foundation 下 `ByteCountFormatter` 将 0 字节拼写成 "Zero KB"。
+    private func formatBytes(_ bytes: UInt64) -> String {
+        guard bytes > 0 else { return "0 KB" }
+        return ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
     }
 
     @ViewBuilder private var buttons: some View {
