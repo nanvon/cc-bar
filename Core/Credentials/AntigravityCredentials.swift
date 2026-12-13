@@ -96,8 +96,10 @@ nonisolated enum AntigravityCredentials {
     }
 
     /// 新版 agy CLI 把登录凭据存进钥匙串（go-keyring），内容为 `go-keyring-base64:` 加 base64 编码的 JSON，结构与文件相同。
+    /// 启用统一登录（unified auth）后，账户名由 `antigravity` 迁至 `antigravity-unified`；按新优先、旧兜底顺序读取。
     static let cliKeychainService = "gemini"
     static let cliKeychainAccount = "antigravity"
+    static let cliKeychainAccounts = ["antigravity-unified", cliKeychainAccount]
 
     /// 钥匙串 / CLI 文件里的一份登录凭据。
     nonisolated struct CLIToken: Sendable {
@@ -150,10 +152,26 @@ nonisolated enum AntigravityCredentials {
         return .missing
     }
 
-    nonisolated private static func loadCLITokenFromKeychain() -> CLITokenLoad {
+    nonisolated static func loadCLITokenFromKeychain(
+        accounts: [String] = cliKeychainAccounts,
+        reader: (_ service: String, _ account: String) -> CLITokenLoad = readKeychainToken
+    ) -> CLITokenLoad {
+        for account in accounts {
+            let result = reader(cliKeychainService, account)
+            switch result {
+            case .found, .unreadable:
+                return result
+            case .missing:
+                continue
+            }
+        }
+        return .missing
+    }
+
+    nonisolated private static func readKeychainToken(service: String, account: String) -> CLITokenLoad {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        proc.arguments = ["find-generic-password", "-s", cliKeychainService, "-a", cliKeychainAccount, "-w"]
+        proc.arguments = ["find-generic-password", "-s", service, "-a", account, "-w"]
         let pipe = Pipe()
         let err = Pipe()
         proc.standardOutput = pipe

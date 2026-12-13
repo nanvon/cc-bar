@@ -43,7 +43,7 @@ nonisolated enum AntigravityQuotaClient {
 
     // MARK: - CLI 查询（仅调用官方 agy）
 
-    private actor CLIQuery {
+    actor CLIQuery {
         static let shared = CLIQuery()
         private var failedSession: String?
         private var failedAt: Date?
@@ -51,22 +51,49 @@ nonisolated enum AntigravityQuotaClient {
 
         private static let signedOutDefaultsKey = "antigravityCLISignedOutTokenSignatureV1"
         /// 确认 agy 登录失效时其凭据（钥匙串或文件）的签名。凭据变化后才再调用 agy；持久化，重启后不再试。
-        private var signedOutSignature = UserDefaults.standard.string(forKey: CLIQuery.signedOutDefaultsKey)
+        private var signedOutSignature: String?
+
+        private let defaults: UserDefaults
+        private let loadCLITokenHandler: @Sendable () async -> AntigravityCredentials.CLITokenLoad
+        private let cliExecutableHandler: @Sendable () -> URL?
+        private let proxyEnvironmentHandler: @Sendable () -> [String: String]?
+        private let runCLIHandler: @Sendable (URL, [String: String]) -> CLIRun
+
+        init(
+            defaults: UserDefaults = .standard,
+            loadCLIToken: @escaping @Sendable () async -> AntigravityCredentials.CLITokenLoad = {
+                await Task.detached(priority: .utility) { AntigravityCredentials.loadCLIToken() }.value
+            },
+            cliExecutable: @escaping @Sendable () -> URL? = { AntigravityQuotaClient.cliExecutable() },
+            proxyEnvironment: @escaping @Sendable () -> [String: String]? = {
+                NetworkProxy.subprocessEnvironment(base: ProcessInfo.processInfo.environment)
+            },
+            runCLI: @escaping @Sendable (URL, [String: String]) -> CLIRun = { executable, environment in
+                AntigravityQuotaClient.runCLI(executable: executable, environment: environment)
+            }
+        ) {
+            self.defaults = defaults
+            self.signedOutSignature = defaults.string(forKey: Self.signedOutDefaultsKey)
+            self.loadCLITokenHandler = loadCLIToken
+            self.cliExecutableHandler = cliExecutable
+            self.proxyEnvironmentHandler = proxyEnvironment
+            self.runCLIHandler = runCLI
+        }
 
         func fetch(sessionKey: String, force: Bool) async -> CLIResult {
             if !force, failedSession == sessionKey, let failedAt, Date().timeIntervalSince(failedAt) < 15 * 60 {
                 return .failure(lastError)
             }
-            guard let executable = AntigravityQuotaClient.cliExecutable() else {
+            guard let executable = cliExecutableHandler() else {
                 return .cliMissing
             }
             // 代理配置不可用时不让 agy 绕开代理直连。
-            guard let environment = NetworkProxy.subprocessEnvironment(base: ProcessInfo.processInfo.environment) else {
+            guard let environment = proxyEnvironmentHandler() else {
                 return .failure(.network(.proxyUnavailable))
             }
             // 仅在存在钥匙串 / CLI 登录态时调用 agy，防止未登录时唤醒浏览器登录页。
             let token: AntigravityCredentials.CLIToken
-            switch await Self.loadCLIToken() {
+            switch await loadCLITokenHandler() {
             case .found(let found):
                 token = found
             case .missing:
@@ -75,7 +102,7 @@ nonisolated enum AntigravityQuotaClient {
                 recordFailure(error, sessionKey: sessionKey, detail: "keychain read failed")
                 return .failure(error)
             }
-            if token.signature == signedOutSignature {
+            if !force, token.signature == signedOutSignature {
                 return .signedOut
             }
             if token.refreshToken == nil, !token.isValid {
@@ -83,9 +110,9 @@ nonisolated enum AntigravityQuotaClient {
                 return .signedOut
             }
 
-            let tokenWasValid = token.isValid
+            let handler = runCLIHandler
             let run = await Task.detached(priority: .utility) {
-                AntigravityQuotaClient.runCLI(executable: executable, environment: environment)
+                handler(executable, environment)
             }.value
             let result = AntigravityQuotaClient.evaluateCLIRun(run)
             switch result {
@@ -94,7 +121,7 @@ nonisolated enum AntigravityQuotaClient {
                 failedAt = nil
                 if signedOutSignature != nil {
                     signedOutSignature = nil
-                    UserDefaults.standard.removeObject(forKey: Self.signedOutDefaultsKey)
+                    defaults.removeObject(forKey: Self.signedOutDefaultsKey)
                 }
                 return .success(snapshot)
             case .failure(let error):
@@ -102,11 +129,7 @@ nonisolated enum AntigravityQuotaClient {
                     markSignedOut(token.signature)
                     return .signedOut
                 }
-                // token 本就过期且调用 agy 后仍未续期成功：视为登录失效，停调用直到重新登录。
-                if !tokenWasValid, case .found(let current) = await Self.loadCLIToken(), !current.isValid {
-                    markSignedOut(current.signature)
-                    return .signedOut
-                }
+                // 超时、429、网络瞬断等非登录错误哪怕遇到 access_token 暂过期也不能误判为已登出，否则会锁死 agy。
                 recordFailure(error, sessionKey: sessionKey, detail: AntigravityQuotaClient.describe(run))
                 return .failure(error)
             }
@@ -123,12 +146,8 @@ nonisolated enum AntigravityQuotaClient {
 
         private func markSignedOut(_ signature: String) {
             signedOutSignature = signature
-            UserDefaults.standard.set(signature, forKey: Self.signedOutDefaultsKey)
+            defaults.set(signature, forKey: Self.signedOutDefaultsKey)
             AppLog.info(.credentials, "antigravity CLI signed out; agy skipped until its credential changes")
-        }
-
-        private static func loadCLIToken() async -> AntigravityCredentials.CLITokenLoad {
-            await Task.detached(priority: .utility) { AntigravityCredentials.loadCLIToken() }.value
         }
     }
 

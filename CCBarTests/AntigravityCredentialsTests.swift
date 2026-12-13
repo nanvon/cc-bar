@@ -87,6 +87,105 @@ final class AntigravityCredentialsTests: XCTestCase {
         XCTAssertFalse(legacy.isValid)
     }
 
+    func testKeychainLookupPrefersUnifiedAccountAndFallsBackOnlyOnMissing() throws {
+        var queriedAccounts: [String] = []
+        let unified = keychain(#"{"auth_method":"oauth-personal","id_token_email":"u@example.com","unified":true,"writer_id":"w","token":{"access_token":"unified","refresh_token":"r","expiry":"2099-01-01T00:00:00Z"}}"#)
+        let legacy = keychain(#"{"token":{"access_token":"legacy"}}"#)
+
+        // 1. 优先命中 antigravity-unified，不再回读旧账户。
+        let first = AntigravityCredentials.loadCLITokenFromKeychain { service, account in
+            XCTAssertEqual(service, "gemini")
+            queriedAccounts.append(account)
+            return account == "antigravity-unified" ? unified : legacy
+        }
+        XCTAssertEqual(queriedAccounts, ["antigravity-unified"])
+        guard case .found(let unifiedToken) = first else { return XCTFail("expected unified token") }
+        XCTAssertEqual(unifiedToken.accessToken, "unified")
+        XCTAssertEqual(unifiedToken.account.email, "u@example.com")
+
+        // 2. antigravity-unified 存在但读取受拒/损坏时立即报错，不降级借用旧账户。
+        queriedAccounts.removeAll()
+        let denied = AntigravityCredentials.loadCLITokenFromKeychain { _, account in
+            queriedAccounts.append(account)
+            return account == "antigravity-unified" ? .unreadable(.transport("denied")) : legacy
+        }
+        XCTAssertEqual(queriedAccounts, ["antigravity-unified"])
+        guard case .unreadable = denied else { return XCTFail("expected unreadable error") }
+
+        // 3. 仅当 antigravity-unified 缺失时才兼容旧账户 antigravity。
+        queriedAccounts.removeAll()
+        let fallback = AntigravityCredentials.loadCLITokenFromKeychain { _, account in
+            queriedAccounts.append(account)
+            return account == "antigravity" ? legacy : .missing
+        }
+        XCTAssertEqual(queriedAccounts, ["antigravity-unified", "antigravity"])
+        guard case .found(let legacyToken) = fallback else { return XCTFail("expected legacy token") }
+        XCTAssertEqual(legacyToken.accessToken, "legacy")
+    }
+
+    func testCLIQueryDoesNotLockOutExpiredTokenOnTransientFailureAndRecoversOnForceRefresh() async throws {
+        let suiteName = "ccbar-ag-cli-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let expiredWithRefresh = keychain(#"{"token":{"access_token":"old","refresh_token":"refresh","expiry":"2000-01-01T00:00:00Z"}}"#)
+        let dummyExe = home.appendingPathComponent("agy")
+
+        // 1. access_token 过期但有 refresh_token，若遇到超时等瞬断，应返回 .failure 并进入冷却而非写死 signedOut。
+        let timeoutQuery = AntigravityQuotaClient.CLIQuery(
+            defaults: defaults,
+            loadCLIToken: { expiredWithRefresh },
+            cliExecutable: { dummyExe },
+            proxyEnvironment: { [:] },
+            runCLI: { _, _ in
+                .init(data: nil, errorData: nil, exitStatus: 1, timedOut: true, drained: true)
+            }
+        )
+        let transient = await timeoutQuery.fetch(sessionKey: "s1", force: false)
+        guard case .failure(.transport) = transient else {
+            return XCTFail("expected transient transport failure, got \(transient)")
+        }
+        XCTAssertNil(defaults.string(forKey: "antigravityCLISignedOutTokenSignatureV1"))
+
+        // 2. 确认明确登录失效才会写入 signedOut 锁，且手动 force 刷新可绕过锁重检并在成功后清除锁。
+        nonisolated final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ next: Bool) { lock.withLock { value = next } }
+        }
+        let shouldSucceed = Flag()
+        let authQuery = AntigravityQuotaClient.CLIQuery(
+            defaults: defaults,
+            loadCLIToken: { expiredWithRefresh },
+            cliExecutable: { dummyExe },
+            proxyEnvironment: { [:] },
+            runCLI: { _, _ in
+                if !shouldSucceed.get() {
+                    return .init(data: nil, errorData: Data("Not logged in.".utf8), exitStatus: 1, timedOut: false, drained: true)
+                }
+                let json = Data(#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","name":"5H","window":"5h","remaining_fraction":0.9,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}"#.utf8)
+                return .init(data: json, errorData: nil, exitStatus: 0, timedOut: false, drained: true)
+            }
+        )
+
+        guard case .signedOut = await authQuery.fetch(sessionKey: "s1", force: false) else {
+            return XCTFail("expected signedOut on auth failure")
+        }
+        XCTAssertNotNil(defaults.string(forKey: "antigravityCLISignedOutTokenSignatureV1"))
+
+        shouldSucceed.set(true)
+        // 自动刷新继续跳过，避免弹登录页；手动 force 刷新可以重检并解除锁定。
+        guard case .signedOut = await authQuery.fetch(sessionKey: "s1", force: false) else {
+            return XCTFail("expected auto refresh to stay skipped while signedOutSignature matches")
+        }
+        guard case .success(let snapshot) = await authQuery.fetch(sessionKey: "s1", force: true) else {
+            return XCTFail("expected manual force refresh to recover")
+        }
+        XCTAssertEqual(snapshot.primaryWindow?.remainingPercent ?? 0, 90, accuracy: 0.01)
+        XCTAssertNil(defaults.string(forKey: "antigravityCLISignedOutTokenSignatureV1"))
+    }
+
     func testParseCLISupportsUsageAndQuotaCommandsAndArgonCarbonOrder() throws {
         for commandName in ["usage", "quota"] {
             let root: [String: Any] = [
