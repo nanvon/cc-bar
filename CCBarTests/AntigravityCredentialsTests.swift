@@ -139,7 +139,8 @@ final class AntigravityCredentialsTests: XCTestCase {
             proxyEnvironment: { [:] },
             runCLI: { _, _ in
                 .init(data: nil, errorData: nil, exitStatus: 1, timedOut: true, drained: true)
-            }
+            },
+            loginStatus: { _, _ in .unknown }
         )
         let transient = await timeoutQuery.fetch(sessionKey: "s1", force: false)
         guard case .failure(.transport) = transient else {
@@ -166,7 +167,8 @@ final class AntigravityCredentialsTests: XCTestCase {
                 }
                 let json = Data(#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","name":"5H","window":"5h","remaining_fraction":0.9,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}"#.utf8)
                 return .init(data: json, errorData: nil, exitStatus: 0, timedOut: false, drained: true)
-            }
+            },
+            loginStatus: { _, _ in .unknown }
         )
 
         guard case .signedOut = await authQuery.fetch(sessionKey: "s1", force: false) else {
@@ -184,6 +186,64 @@ final class AntigravityCredentialsTests: XCTestCase {
         }
         XCTAssertEqual(snapshot.primaryWindow?.remainingPercent ?? 0, 90, accuracy: 0.01)
         XCTAssertNil(defaults.string(forKey: "antigravityCLISignedOutTokenSignatureV1"))
+    }
+
+    func testCLIQueryLocksSignedOutFromLoginStatusWithoutRunningUsage() async throws {
+        let suiteName = "ccbar-ag-cli-status-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        nonisolated final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let usageRuns = Counter()
+        let token = keychain(#"{"token":{"access_token":"a","refresh_token":"r","expiry":"2000-01-01T00:00:00Z"}}"#)
+        let query = AntigravityQuotaClient.CLIQuery(
+            defaults: defaults,
+            loadCLIToken: { token },
+            cliExecutable: { URL(fileURLWithPath: "/nonexistent/agy") },
+            proxyEnvironment: { [:] },
+            runCLI: { _, _ in
+                usageRuns.increment()
+                return .init(data: nil, errorData: nil, exitStatus: 1, timedOut: false, drained: true)
+            },
+            loginStatus: { _, _ in .signedOut }
+        )
+
+        guard case .signedOut = await query.fetch(sessionKey: "s", force: false) else {
+            return XCTFail("expected signedOut from login status")
+        }
+        XCTAssertEqual(usageRuns.get(), 0)
+        XCTAssertNotNil(defaults.string(forKey: "antigravityCLISignedOutTokenSignatureV1"))
+    }
+
+    func testEvaluateLoginStatusOnlyTreatsPlainExitOneAsSignedOut() {
+        func run(_ exit: Int32?, _ stderr: String = "", timedOut: Bool = false) -> AntigravityQuotaClient.CLIRun {
+            .init(data: nil, errorData: Data(stderr.utf8), exitStatus: exit, timedOut: timedOut, drained: true)
+        }
+        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(0)), .signedIn)
+        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "Not signed in.")), .signedOut)
+        // 旧版 agy 不认识该命令、沙箱启动失败、超时都不能判成未登录。
+        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "Error: unknown command \"login\"")), .unknown)
+        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(2, "flag provided but not defined: -status")), .unknown)
+        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(71)), .unknown)
+        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(nil)), .unknown)
+        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, timedOut: true)), .unknown)
+    }
+
+    func testAgyAlwaysRunsInsideNoBrowserSandbox() {
+        let agy = URL(fileURLWithPath: "/Users/test/.local/bin/agy")
+        let invocation = AntigravityQuotaClient.sandboxedInvocation(executable: agy, arguments: ["login", "--status"])
+        XCTAssertEqual(invocation.executable.path, "/usr/bin/sandbox-exec")
+        XCTAssertEqual(invocation.arguments.first, "-p")
+        XCTAssertEqual(Array(invocation.arguments.suffix(3)), [agy.path, "login", "--status"])
+        let profile = AntigravityQuotaClient.noBrowserSandboxProfile
+        XCTAssertTrue(profile.contains(#"(deny process-exec (literal "/usr/bin/open"))"#))
+        XCTAssertTrue(profile.contains(#"(deny process-exec (literal "/usr/bin/osascript"))"#))
+        XCTAssertTrue(profile.contains("(deny lsopen)"))
     }
 
     func testParseCLISupportsUsageAndQuotaCommandsAndArgonCarbonOrder() throws {

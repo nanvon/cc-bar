@@ -33,6 +33,29 @@ nonisolated enum AntigravityQuotaClient {
         var drained: Bool
     }
 
+    /// `agy login --status` 的结论。只有明确未登录才算 `.signedOut`；旧版 agy 不支持该命令、超时等都算 `.unknown`。
+    enum CLILoginStatus: Sendable, Equatable {
+        case signedIn
+        case signedOut
+        case unknown
+    }
+
+    /// 启动 agy 的沙箱：禁止它及其子进程执行 `open` / `osascript`，也禁止经 LaunchServices 打开 URL 或 App。
+    /// agy 登录失效时会自己拉起浏览器登录页（不看 `BROWSER`），cc-bar 不允许出现这种行为。
+    static let sandboxExecutable = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+    static let noBrowserSandboxProfile = """
+        (version 1)
+        (allow default)
+        (deny process-exec (literal "/usr/bin/open"))
+        (deny process-exec (literal "/usr/bin/osascript"))
+        (deny lsopen)
+        """
+
+    /// 所有 agy 调用都经沙箱启动，返回实际要执行的程序与参数。
+    static func sandboxedInvocation(executable: URL, arguments: [String]) -> (executable: URL, arguments: [String]) {
+        (sandboxExecutable, ["-p", noBrowserSandboxProfile, executable.path] + arguments)
+    }
+
     static func isCLIAvailable() -> Bool {
         cliExecutable() != nil
     }
@@ -58,6 +81,7 @@ nonisolated enum AntigravityQuotaClient {
         private let cliExecutableHandler: @Sendable () -> URL?
         private let proxyEnvironmentHandler: @Sendable () -> [String: String]?
         private let runCLIHandler: @Sendable (URL, [String: String]) -> CLIRun
+        private let loginStatusHandler: @Sendable (URL, [String: String]) -> CLILoginStatus
 
         init(
             defaults: UserDefaults = .standard,
@@ -70,6 +94,9 @@ nonisolated enum AntigravityQuotaClient {
             },
             runCLI: @escaping @Sendable (URL, [String: String]) -> CLIRun = { executable, environment in
                 AntigravityQuotaClient.runCLI(executable: executable, environment: environment)
+            },
+            loginStatus: @escaping @Sendable (URL, [String: String]) -> CLILoginStatus = { executable, environment in
+                AntigravityQuotaClient.checkLoginStatus(executable: executable, environment: environment)
             }
         ) {
             self.defaults = defaults
@@ -78,6 +105,7 @@ nonisolated enum AntigravityQuotaClient {
             self.cliExecutableHandler = cliExecutable
             self.proxyEnvironmentHandler = proxyEnvironment
             self.runCLIHandler = runCLI
+            self.loginStatusHandler = loginStatus
         }
 
         func fetch(sessionKey: String, force: Bool) async -> CLIResult {
@@ -106,6 +134,16 @@ nonisolated enum AntigravityQuotaClient {
                 return .signedOut
             }
             if token.refreshToken == nil, !token.isValid {
+                markSignedOut(token.signature)
+                return .signedOut
+            }
+
+            // 先用 `agy login --status` 确认登录态；明确未登录就不再跑 `/usage`。
+            let statusHandler = loginStatusHandler
+            let status = await Task.detached(priority: .utility) {
+                statusHandler(executable, environment)
+            }.value
+            if status == .signedOut {
                 markSignedOut(token.signature)
                 return .signedOut
             }
@@ -222,9 +260,50 @@ nonisolated enum AntigravityQuotaClient {
     }
 
     private static func runCLI(executable: URL, environment: [String: String]) -> CLIRun {
+        runSandboxedCLI(
+            executable: executable,
+            arguments: ["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"],
+            environment: environment,
+            timeout: 30
+        )
+    }
+
+    /// 在沙箱里执行 `agy login --status`，只读判断登录态。
+    private static func checkLoginStatus(executable: URL, environment: [String: String]) -> CLILoginStatus {
+        evaluateLoginStatus(runSandboxedCLI(
+            executable: executable,
+            arguments: ["login", "--status"],
+            environment: environment,
+            timeout: 10
+        ))
+    }
+
+    /// 退出码 0 为已登录，1 为未登录（agy 帮助里的约定）。带用法 / 未知参数提示的输出说明 agy 版本不支持该命令，按未知处理。
+    static func evaluateLoginStatus(_ run: CLIRun) -> CLILoginStatus {
+        guard !run.timedOut, let exitStatus = run.exitStatus else { return .unknown }
+        if exitStatus == 0 { return .signedIn }
+        guard exitStatus == 1 else { return .unknown }
+        let text = [run.data, run.errorData].compactMap { $0.flatMap { String(data: $0, encoding: .utf8) } }
+            .joined(separator: " ").lowercased()
+        let unsupported = ["unknown", "usage:", "not defined", "invalid", "unrecognized"].contains(where: text.contains)
+        return unsupported ? .unknown : .signedOut
+    }
+
+    private static func runSandboxedCLI(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String],
+        timeout: TimeInterval
+    ) -> CLIRun {
+        // 沙箱不可用时不启动 agy，宁可查不到额度也不让它有机会打开浏览器。
+        guard FileManager.default.isExecutableFile(atPath: sandboxExecutable.path) else {
+            AppLog.warn(.quota, "antigravity CLI not started: sandbox-exec unavailable")
+            return CLIRun(data: nil, errorData: nil, exitStatus: nil, timedOut: false, drained: false)
+        }
+        let invocation = sandboxedInvocation(executable: executable, arguments: arguments)
         let process = Process()
-        process.executableURL = executable
-        process.arguments = ["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"]
+        process.executableURL = invocation.executable
+        process.arguments = invocation.arguments
         var environment = environment
         environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         environment["BROWSER"] = "/usr/bin/true"
@@ -263,7 +342,7 @@ nonisolated enum AntigravityQuotaClient {
             drain(handle: errorOutput.fileHandleForReading, into: errorBuffer, onOverflow: {})
         }
 
-        let timedOut = completed.wait(timeout: .now() + 30) == .timedOut
+        let timedOut = completed.wait(timeout: .now() + timeout) == .timedOut
         if timedOut {
             process.terminate()
             if completed.wait(timeout: .now() + 0.5) == .timedOut {
