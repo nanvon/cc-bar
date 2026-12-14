@@ -236,9 +236,20 @@ nonisolated struct QuotaWindow: Sendable, Equatable, Codable {
     var resetsAt: Date?
     /// 窗口长度（秒），可空
     var windowSeconds: Int?
+    /// 同组周额度耗尽后官方暂停 5 小时窗口（展示为受限 0%，不继承旧重置时间、不按真实耗尽发提醒）
+    var isCappedByWeeklyLimit: Bool? = nil
 
     var remainingPercent: Double {
         max(0, min(100, 100 - usedPercent))
+    }
+
+    static func cappedByWeeklyLimit(windowSeconds: Int? = 5 * 3600) -> QuotaWindow {
+        QuotaWindow(
+            usedPercent: 100,
+            resetsAt: nil,
+            windowSeconds: windowSeconds,
+            isCappedByWeeklyLimit: true
+        )
     }
 }
 
@@ -407,11 +418,15 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
             carryingReset(for: $0, previousByID: previousByID, now: now) ?? $0
         }
         // Gemini 窗口单独保活
-        if next.geminiWindow?.resetsAt == nil, !isUnstartedWindow(next.geminiWindow),
+        if next.geminiWindow?.resetsAt == nil,
+           next.geminiWindow?.isCappedByWeeklyLimit != true,
+           !isUnstartedWindow(next.geminiWindow),
            let prev = previous.geminiWindow, let reset = prev.resetsAt, reset > now {
             next.geminiWindow?.resetsAt = reset
         }
-        if next.geminiWeekly?.resetsAt == nil, !isUnstartedWindow(next.geminiWeekly),
+        if next.geminiWeekly?.resetsAt == nil,
+           next.geminiWeekly?.isCappedByWeeklyLimit != true,
+           !isUnstartedWindow(next.geminiWeekly),
            let prev = previous.geminiWeekly, let reset = prev.resetsAt, reset > now {
             next.geminiWeekly?.resetsAt = reset
         }
@@ -430,6 +445,7 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
         now: Date
     ) -> QuotaLimit? {
         guard var limit, limit.window.resetsAt == nil,
+              limit.window.isCappedByWeeklyLimit != true,
               !isUnstartedWindow(limit.window),
               let previous = previousByID[limit.id],
               previous.kind == limit.kind,

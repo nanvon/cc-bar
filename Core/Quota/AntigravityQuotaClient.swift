@@ -590,18 +590,41 @@ nonisolated enum AntigravityQuotaClient {
         var planType: String?
     }
 
+    private static func isGeminiBucket(id: String, groupName: String) -> Bool {
+        if id.hasPrefix("gemini") { return true }
+        if id.hasPrefix("3p") || id.hasPrefix("third") || id.hasPrefix("claude") || id.hasPrefix("gpt") {
+            return false
+        }
+        return groupName.contains("gemini")
+    }
+
     private static func parseGroups(_ groups: [[String: Any]], fetchedAt: Date) -> GroupParsed {
         var result = GroupParsed()
+        var disabledFiveHour = false
+        var disabledGeminiFiveHour = false
         for group in groups {
             guard let groupBuckets = group["buckets"] as? [[String: Any]] else { continue }
             let groupName = ((group["displayName"] as? String) ?? "").lowercased()
             for bucket in groupBuckets {
-                guard bucket["disabled"] as? Bool != true,
-                      let remaining = remainingFraction(in: bucket), remaining.isFinite,
-                      (0...1).contains(remaining) else { continue }
                 let id = (bucket["bucketId"] as? String ?? "").lowercased()
                 let name = (bucket["displayName"] as? String ?? "").lowercased()
                 let windowTag = (bucket["window"] as? String ?? "").lowercased()
+                let isGemini = isGeminiBucket(id: id, groupName: groupName)
+                let isWeekly = id.contains("week") || windowTag.contains("week") || name.contains("week")
+
+                if bucket["disabled"] as? Bool == true {
+                    if id != "gemini-argon-wtu-weekly", id != "gemini-carbon-wtu-weekly", !isWeekly {
+                        if isGemini {
+                            disabledGeminiFiveHour = true
+                        } else {
+                            disabledFiveHour = true
+                        }
+                    }
+                    continue
+                }
+
+                guard let remaining = remainingFraction(in: bucket), remaining.isFinite,
+                      (0...1).contains(remaining) else { continue }
                 let reset = resetDate(value: bucket["resetTime"])
 
                 if id == "gemini-argon-wtu-weekly" {
@@ -613,15 +636,6 @@ nonisolated enum AntigravityQuotaClient {
                     continue
                 }
 
-                let isGemini: Bool
-                if id.hasPrefix("gemini") {
-                    isGemini = true
-                } else if id.hasPrefix("3p") || id.hasPrefix("third") || id.hasPrefix("claude") || id.hasPrefix("gpt") {
-                    isGemini = false
-                } else {
-                    isGemini = groupName.contains("gemini")
-                }
-                let isWeekly = id.contains("week") || windowTag.contains("week") || name.contains("week")
                 if isGemini {
                     if isWeekly {
                         adoptMin(&result.geminiWeekly, remaining: remaining, reset: reset, windowSeconds: 7 * 24 * 3600)
@@ -634,6 +648,18 @@ nonisolated enum AntigravityQuotaClient {
                     adoptMin(&result.fiveHour, remaining: remaining, reset: reset, windowSeconds: 5 * 3600)
                 }
             }
+        }
+        // 周额度用尽后，官方会把同组 5 小时桶置为 disabled（且仍带 remaining_fraction=1、reset_time=nil）。
+        // 这时保留 5 小时行并标记为受周限停用，未达周限或独立模型桶的 disabled 仍跳过。
+        if result.fiveHour == nil, disabledFiveHour,
+           let weekly = result.weekly, weekly.remainingPercent <= 0
+        {
+            result.fiveHour = .cappedByWeeklyLimit(windowSeconds: 5 * 3600)
+        }
+        if result.geminiWindow == nil, disabledGeminiFiveHour,
+           let geminiWeekly = result.geminiWeekly, geminiWeekly.remainingPercent <= 0
+        {
+            result.geminiWindow = .cappedByWeeklyLimit(windowSeconds: 5 * 3600)
         }
         return result
     }

@@ -310,6 +310,9 @@ enum DiagnosticsBundle {
 
     private static func describe(_ window: QuotaWindow) -> String {
         let percent = String(format: "%.1f%%", window.remainingPercent)
+        if window.isCappedByWeeklyLimit == true {
+            return "\(percent) left (weekly cap)"
+        }
         return "\(percent) left (resets \(stamp(window.resetsAt)))"
     }
 

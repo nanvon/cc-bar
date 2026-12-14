@@ -260,6 +260,123 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(Set(payload.lastSamples.values.map(\.limitID)), ["gemini-5h", "gemini-weekly"])
     }
 
+    func testAntigravityDisabledClaude5HShownAsWeeklyCapOnlyWhenWeeklyExhausted() throws {
+        let now = Date(timeIntervalSince1970: 1_792_389_600)
+        // 实测 `agy usage --json`：3p-weekly 归零时，3p-5h 会带上 disabled=true、remaining_fraction=1、reset_time=null。
+        let cliGroupsExhausted: [[String: Any]] = [
+            [
+                "name": "Gemini Models",
+                "buckets": [
+                    ["id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.89, "reset_time": "2026-12-20T07:16:34Z"],
+                    ["id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.96, "reset_time": "2026-12-14T12:23:48Z"],
+                ],
+            ],
+            [
+                "name": "Claude and GPT models",
+                "buckets": [
+                    ["id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-18T13:24:44Z"],
+                    ["id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remaining_fraction": 1, "reset_time": NSNull()],
+                ],
+            ],
+        ]
+        let cliRoot: [String: Any] = [
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": cliGroupsExhausted]],
+        ]
+        let snapshot = try XCTUnwrap(AntigravityQuotaClient.parseCLI(root: cliRoot, fetchedAt: now))
+        XCTAssertEqual(snapshot.allLimits.map(\.id), ["gemini-5h", "gemini-weekly", "claude-5h", "claude-weekly"])
+        let claude5h = try XCTUnwrap(snapshot.allLimits.first { $0.id == "claude-5h" })
+        XCTAssertEqual(claude5h.kind, .fiveHour)
+        XCTAssertEqual(claude5h.displayName, "Claude 5H")
+        XCTAssertEqual(claude5h.window.remainingPercent, 0, accuracy: 0.001)
+        XCTAssertEqual(claude5h.window.usedPercent, 100, accuracy: 0.001)
+        XCTAssertNil(claude5h.window.resetsAt)
+        XCTAssertEqual(claude5h.window.windowSeconds, 5 * 3600)
+        XCTAssertEqual(claude5h.window.isCappedByWeeklyLimit, true)
+
+        // 桶顺序倒转（5h disabled 出现在 weekly 之前）也必须一致，并且保留旧快照时不能把过期前的 5h 重置时间带回来。
+        let reversedGroups: [[String: Any]] = [
+            [
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    ["bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remainingFraction": 1],
+                    ["bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0, "resetTime": "2026-12-18T13:24:44Z"],
+                ],
+            ],
+        ]
+        let claudeOnly = AntigravityQuotaClient.parse(root: ["groups": reversedGroups], fetchedAt: now).snapshot
+        XCTAssertEqual(claudeOnly.primaryLimit?.id, "claude-5h")
+        XCTAssertEqual(claudeOnly.primaryWindow?.isCappedByWeeklyLimit, true)
+        let previousActive = QuotaSnapshot(
+            app: .antigravity,
+            primaryLimit: QuotaLimit(
+                id: "claude-5h",
+                kind: .fiveHour,
+                displayName: "Claude 5H",
+                window: QuotaWindow(usedPercent: 35, resetsAt: now.addingTimeInterval(2 * 3600), windowSeconds: 5 * 3600)
+            ),
+            secondaryLimit: claudeOnly.secondaryLimit,
+            planType: nil,
+            fetchedAt: now.addingTimeInterval(-60)
+        )
+        let preserved = claudeOnly.preservingFutureResetDates(from: previousActive, now: now)
+        XCTAssertNil(preserved.primaryWindow?.resetsAt, "受周限停用的 5H 窗口不能继承上一个周期的重置时间")
+
+        // Claude 作为主条进入历史记录时，受周限停用的 5H 不能记成 100->0 消耗。
+        let history = QuotaHistoryStore.record(
+            payload: QuotaHistoryPayload(dayStart: QuotaHistoryStore.todayStart(now: now)),
+            accountKey: "antigravity:test",
+            app: .antigravity,
+            kind: .antigravityPrimary,
+            snapshot: claudeOnly,
+            sampledAt: now
+        )
+        XCTAssertNil(history.lastSamples[QuotaHistoryStore.seriesKey(accountKey: "antigravity:test", limitKind: .fiveHour)])
+        XCTAssertEqual(history.lastSamples[QuotaHistoryStore.seriesKey(accountKey: "antigravity:test", limitKind: .weekly)]?.remainingPercent, 0)
+
+        // Codable 兼容往返与缺省旧缓存。
+        let encoded = try JSONEncoder().encode(snapshot)
+        let decoded = try JSONDecoder().decode(QuotaSnapshot.self, from: encoded)
+        XCTAssertEqual(decoded.allLimits.first { $0.id == "claude-5h" }?.window.isCappedByWeeklyLimit, true)
+
+        // 周额度仍有余量（或 Gemini 周耗尽仅带 disabled Argon）时，disabled 桶保持隐藏。
+        let stillHasWeekly: [[String: Any]] = [
+            cliGroupsExhausted[0],
+            [
+                "name": "Claude and GPT models",
+                "buckets": [
+                    ["id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.4, "reset_time": "2026-12-18T13:24:44Z"],
+                    ["id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remaining_fraction": 1],
+                ],
+            ],
+        ]
+        let unexhausted = try XCTUnwrap(AntigravityQuotaClient.parseCLI(
+            root: ["status": "SUCCESS", "command": ["name": "usage", "data": ["groups": stillHasWeekly]]],
+            fetchedAt: now
+        ))
+        XCTAssertEqual(unexhausted.allLimits.map(\.id), ["gemini-5h", "gemini-weekly", "claude-weekly"])
+
+        // Gemini 对称场景 + 禁用的 Argon 依然跳过。
+        let geminiExhausted: [[String: Any]] = [
+            [
+                "displayName": "Gemini Models",
+                "buckets": [
+                    ["bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0, "resetTime": "2026-12-20T07:16:34Z"],
+                    ["bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remainingFraction": 1],
+                ],
+            ],
+            [
+                "displayName": "Gemini 4 Argon",
+                "buckets": [
+                    ["bucketId": "gemini-argon-wtu-weekly", "displayName": "Gemini 4 Argon Weekly Limit", "window": "weekly", "disabled": true, "remainingFraction": 0.5],
+                ],
+            ],
+        ]
+        let geminiSnap = AntigravityQuotaClient.parse(root: ["groups": geminiExhausted], fetchedAt: now).snapshot
+        XCTAssertEqual(geminiSnap.allLimits.map(\.id), ["gemini-5h", "gemini-weekly"])
+        XCTAssertEqual(geminiSnap.primaryWindow?.isCappedByWeeklyLimit, true)
+    }
+
     func testWeeklyToFiveHourRatioOffsetsInWindowRecoveriesWithoutCrossWindowOffset() {
         let base = Date(timeIntervalSince1970: 1_792_389_600)
         let accountKey = "antigravity:primary:test"

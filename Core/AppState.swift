@@ -3079,6 +3079,9 @@ final class AppState {
     /// "大概几点出的问题"对上。
     private func format(window w: QuotaWindow) -> String {
         let pct = String(format: "%.1f%% left", w.remainingPercent)
+        if w.isCappedByWeeklyLimit == true {
+            return "\(pct) (weekly cap)"
+        }
         return "\(pct) (resets \(logStamp(w.resetsAt)))"
     }
 

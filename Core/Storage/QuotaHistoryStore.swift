@@ -595,7 +595,7 @@ enum QuotaHistoryStore {
             $0.id == "gemini-5h" || $0.id == "gemini-weekly"
         } : []
         let limits = (geminiLimits.isEmpty ? [snapshot.primaryLimit, snapshot.secondaryLimit].compactMap { $0 } : geminiLimits)
-            .filter { $0.kind == .fiveHour || $0.kind == .weekly }
+            .filter { ($0.kind == .fiveHour || $0.kind == .weekly) && $0.window.isCappedByWeeklyLimit != true }
         guard !limits.isEmpty else {
             return prune(payload, now: sampledAt)
         }
