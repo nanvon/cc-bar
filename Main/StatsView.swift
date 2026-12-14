@@ -1060,7 +1060,7 @@ struct StatsView: View {
 
         return QuotaTimelineWindow(
             kind: kind,
-            currentRemaining: sample?.remainingPercent ?? roundedRemaining(snapshotWindow),
+            currentRemaining: snapshotWindow?.isCappedByWeeklyLimit == true ? 0 : (sample?.remainingPercent ?? roundedRemaining(snapshotWindow)),
             latestSampleAt: sample?.sampledAt,
             resetsAt: snapshotWindow?.resetsAt,
             periods: QuotaHistoryStore.timelinePeriods(

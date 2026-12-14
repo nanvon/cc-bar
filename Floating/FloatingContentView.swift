@@ -109,7 +109,7 @@ private struct FloatingRow: View {
     }
 
     private var barColor: Color {
-        quotaWindowColor(snapshot?.primaryWindow, tint: tint)
+        statusColor(remainingPercent: snapshot?.primaryWindow?.remainingPercent, tint: tint)
     }
 
     private var isUnlimited: Bool {

@@ -611,9 +611,15 @@ nonisolated enum AntigravityQuotaClient {
                 let windowTag = (bucket["window"] as? String ?? "").lowercased()
                 let isGemini = isGeminiBucket(id: id, groupName: groupName)
                 let isWeekly = id.contains("week") || windowTag.contains("week") || name.contains("week")
+                let isFiveHour = windowTag == "5h"
+                    || id.contains("5h")
+                    || name.contains("5h")
+                    || name.contains("5-hour")
+                    || name.contains("5 hour")
+                    || name.contains("five hour")
 
                 if bucket["disabled"] as? Bool == true {
-                    if id != "gemini-argon-wtu-weekly", id != "gemini-carbon-wtu-weekly", !isWeekly {
+                    if id != "gemini-argon-wtu-weekly", id != "gemini-carbon-wtu-weekly", !isWeekly, isFiveHour {
                         if isGemini {
                             disabledGeminiFiveHour = true
                         } else {
@@ -650,14 +656,14 @@ nonisolated enum AntigravityQuotaClient {
             }
         }
         // 周额度用尽后，官方会把同组 5 小时桶置为 disabled（且仍带 remaining_fraction=1、reset_time=nil）。
-        // 这时保留 5 小时行并标记为受周限停用，未达周限或独立模型桶的 disabled 仍跳过。
+        // 这时保留 5 小时行并标记为受周限停用，未达周限或非 5 小时禁用桶仍跳过。
         if result.fiveHour == nil, disabledFiveHour,
-           let weekly = result.weekly, weekly.remainingPercent <= 0
+           let weekly = result.weekly, weekly.remainingPercent <= 0.01
         {
             result.fiveHour = .cappedByWeeklyLimit(windowSeconds: 5 * 3600)
         }
         if result.geminiWindow == nil, disabledGeminiFiveHour,
-           let geminiWeekly = result.geminiWeekly, geminiWeekly.remainingPercent <= 0
+           let geminiWeekly = result.geminiWeekly, geminiWeekly.remainingPercent <= 0.01
         {
             result.geminiWindow = .cappedByWeeklyLimit(windowSeconds: 5 * 3600)
         }

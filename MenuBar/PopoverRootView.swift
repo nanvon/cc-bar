@@ -892,9 +892,9 @@ private struct ServiceBlockView: View {
                         }
                     }
 
-                    if showsPrimaryResetCaption || showsCost {
+                    if !isPrimaryUnused || showsCost {
                         HStack(spacing: 0) {
-                            if showsPrimaryResetCaption {
+                            if !isPrimaryUnused {
                                 BilingualInline(english: "reset", chinese: "重置")
                                     .font(.system(size: 9.5))
                                     .foregroundStyle(.tertiary)
@@ -919,7 +919,7 @@ private struct ServiceBlockView: View {
 
     private func compactLimitRow(_ limit: QuotaLimit) -> some View {
         let remaining = limit.window.remainingPercent
-        let color = quotaWindowColor(limit.window, tint: tint)
+        let color = statusColor(remainingPercent: remaining, tint: tint)
         return HStack(spacing: 10) {
             Text(compactLimitLabel(limit))
                 .font(.system(size: 9, weight: .semibold))
@@ -999,7 +999,7 @@ private struct ServiceBlockView: View {
 
     private var primaryColor: Color {
         guard hasPrimaryLimit, !isUnlimited else { return .secondary }
-        return quotaWindowColor(snapshot?.primaryWindow, tint: tint)
+        return statusColor(remainingPercent: primaryRemaining, tint: tint)
     }
 
     private var visibleSecondaryLimit: QuotaLimit? {
@@ -1031,10 +1031,6 @@ private struct ServiceBlockView: View {
     private var isPrimaryUnused: Bool {
         guard !isUnlimited, let window = snapshot?.primaryWindow else { return false }
         return window.usedPercent == 0 && window.resetsAt == nil
-    }
-
-    private var showsPrimaryResetCaption: Bool {
-        !isPrimaryUnused && snapshot?.primaryWindow?.isCappedByWeeklyLimit != true
     }
 
     private var primaryValueText: String {

@@ -375,6 +375,19 @@ final class QuotaParsingTests: XCTestCase {
         let geminiSnap = AntigravityQuotaClient.parse(root: ["groups": geminiExhausted], fetchedAt: now).snapshot
         XCTAssertEqual(geminiSnap.allLimits.map(\.id), ["gemini-5h", "gemini-weekly"])
         XCTAssertEqual(geminiSnap.primaryWindow?.isCappedByWeeklyLimit, true)
+
+        // 非 5h 的 disabled 桶（如日限桶）即使周限耗尽也必须跳过，不能误判为 5h 受周限停用。
+        let nonFiveHourDisabled: [[String: Any]] = [
+            [
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    ["bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0, "resetTime": "2026-12-18T13:24:44Z"],
+                    ["bucketId": "3p-daily", "displayName": "Daily Limit Remaining", "window": "daily", "disabled": true, "remainingFraction": 1],
+                ],
+            ],
+        ]
+        let nonFiveHourSnap = AntigravityQuotaClient.parse(root: ["groups": nonFiveHourDisabled], fetchedAt: now).snapshot
+        XCTAssertEqual(nonFiveHourSnap.allLimits.map(\.id), ["claude-weekly"])
     }
 
     func testWeeklyToFiveHourRatioOffsetsInWindowRecoveriesWithoutCrossWindowOffset() {
@@ -696,6 +709,7 @@ final class QuotaParsingTests: XCTestCase {
                 isActive: nil
             ),
             secondaryLimit: fresh.secondaryLimit,
+            planType: nil,
             fetchedAt: fetchedAt.addingTimeInterval(-300)
         )
         XCTAssertNil(fresh.preservingFutureResetDates(from: legacyCached, now: fetchedAt).primaryWindow?.resetsAt)
