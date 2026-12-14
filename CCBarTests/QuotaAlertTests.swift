@@ -649,6 +649,53 @@ final class QuotaAlertTests: XCTestCase {
         // 第二次刷新若仍为 0%，由于前一次已非高余量（<50%），不再被过滤，允许正常提醒。
         XCTAssertTrue(QuotaAlertPolicy.suddenZeroDropLimitIDs(in: normalLow, previous: normalLow).isEmpty)
     }
+
+    @MainActor func testAntigravityWeeklyCappedFiveHourDoesNotAlertOrTriggerSuddenZeroDrop() async throws {
+        let h = try AlertHarness()
+        let beforeCap = QuotaSnapshot(
+            app: .antigravity,
+            primaryLimit: QuotaLimit(id: "gemini-5h", kind: .fiveHour, displayName: "Gemini 5H",
+                                   window: QuotaWindow(usedPercent: 4), isActive: nil),
+            secondaryLimit: QuotaLimit(id: "gemini-weekly", kind: .weekly, displayName: "Gemini WK",
+                                     window: QuotaWindow(usedPercent: 11), isActive: nil),
+            auxiliaryLimits: [
+                QuotaLimit(id: "claude-5h", kind: .fiveHour, displayName: "Claude 5H",
+                           window: QuotaWindow(usedPercent: 0), isActive: nil),
+                QuotaLimit(id: "claude-weekly", kind: .weekly, displayName: "Claude WK",
+                           window: QuotaWindow(usedPercent: 85), isActive: nil),
+            ],
+            planType: nil,
+            fetchedAt: start
+        )
+        let capped = QuotaSnapshot(
+            app: .antigravity,
+            primaryLimit: QuotaLimit(id: "gemini-5h", kind: .fiveHour, displayName: "Gemini 5H",
+                                   window: QuotaWindow(usedPercent: 4), isActive: nil),
+            secondaryLimit: QuotaLimit(id: "gemini-weekly", kind: .weekly, displayName: "Gemini WK",
+                                     window: QuotaWindow(usedPercent: 11), isActive: nil),
+            auxiliaryLimits: [
+                QuotaLimit(id: "claude-5h", kind: .fiveHour, displayName: "Claude 5H",
+                           window: QuotaWindow.cappedByWeeklyLimit(windowSeconds: 5 * 3600), isActive: nil),
+                QuotaLimit(id: "claude-weekly", kind: .weekly, displayName: "Claude WK",
+                           window: QuotaWindow(usedPercent: 100, resetsAt: start.addingTimeInterval(4 * 86_400)), isActive: nil),
+            ],
+            planType: nil,
+            fetchedAt: h.date
+        )
+
+        XCTAssertFalse(QuotaAlertPolicy.isTransientAntigravityAnomaly(
+            snapshot: capped, planType: nil,
+            previousSnapshot: beforeCap, previousPlanType: nil,
+            knownLimitIDs: ["gemini-5h", "gemini-weekly", "claude-5h", "claude-weekly"]
+        ))
+        XCTAssertTrue(QuotaAlertPolicy.suddenZeroDropLimitIDs(in: capped, previous: beforeCap).isEmpty)
+
+        h.service.enqueue(h.observation(snapshot: capped))
+        await h.service.waitUntilIdle()
+        XCTAssertEqual(h.client.messages.count, 1)
+        XCTAssertTrue(h.client.messages[0].body.contains("Claude Weekly quota"))
+        XCTAssertFalse(h.client.messages[0].body.contains("Claude 5-hour quota"))
+    }
 }
 
 @MainActor

@@ -140,6 +140,12 @@ func statusColor(remainingPercent: Double?, tint: Color) -> Color {
     return quotaNormalColor
 }
 
+/// 额度窗口状态色：因周限停用时用 `.secondary` 弱化，避免与真正耗尽的周额度并列抢视觉重心；其余统一走 `statusColor`。
+func quotaWindowColor(_ window: QuotaWindow?, tint: Color) -> Color {
+    if window?.isCappedByWeeklyLimit == true { return .secondary }
+    return statusColor(remainingPercent: window?.remainingPercent, tint: tint)
+}
+
 // normal 档统一用石墨灰(中性灰),不随服务识别色变化。
 private let quotaNormalColor = adaptiveColor(
     light: (red: 108, green: 108, blue: 112), // #6C6C70
@@ -252,15 +258,17 @@ struct ResetTimeText: View {
     }
 }
 
-/// 额度窗口重置状态展示：区分「尚未使用」（0% 且无重置时间）、「未知」（已使用但无重置时间）与正常倒计时，
-/// 无窗口数据或不适用时回落为 `—`。`font` / `foregroundStyle` 等由调用方在外层指定。
+/// 额度窗口重置状态展示：区分「已达周限」（因周额度耗尽停用）、「尚未使用」（0% 且无重置时间）、
+/// 「未知」（已使用但无重置时间）与正常倒计时，无窗口数据或不适用时回落为 `—`。`font` / `foregroundStyle` 等由调用方在外层指定。
 struct QuotaWindowStatusText: View {
     let window: QuotaWindow?
     var isApplicable: Bool = true
 
     var body: some View {
         if isApplicable, let window {
-            if window.usedPercent == 0, window.resetsAt == nil {
+            if window.isCappedByWeeklyLimit == true {
+                Text(tr("Weekly cap", "已达周限"))
+            } else if window.usedPercent == 0, window.resetsAt == nil {
                 Text(tr("Unused", "尚未使用"))
             } else if let resetsAt = window.resetsAt {
                 ResetTimeText(resetsAt: resetsAt)

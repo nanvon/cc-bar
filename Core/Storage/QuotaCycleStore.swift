@@ -563,7 +563,8 @@ enum QuotaCycleStore {
         // 非当前约束的窗口（如 5 小时未满时的 weekly）同样返回有效的 percent / resets_at，
         // 过滤会导致周期记录停更，页面停留在旧值。
         for limit in limits where limit.kind == .fiveHour || limit.kind == .weekly {
-            guard let scheduledEndAt = limit.window.resetsAt,
+            guard limit.window.isCappedByWeeklyLimit != true,
+                  let scheduledEndAt = limit.window.resetsAt,
                   let seconds = windowSeconds(for: limit),
                   seconds > 0
             else { continue }

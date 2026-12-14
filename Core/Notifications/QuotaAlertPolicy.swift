@@ -32,7 +32,9 @@ nonisolated enum QuotaAlertPolicy {
         }
         var seen: Set<String> = []
         return limits.filter { limit in
-            guard limit.isActive != false, preferences.includes(limit.kind) else { return false }
+            guard limit.isActive != false,
+                  limit.window.isCappedByWeeklyLimit != true,
+                  preferences.includes(limit.kind) else { return false }
             let supported: Bool
             switch snapshot.app {
             case .codex:
@@ -182,7 +184,9 @@ nonisolated enum QuotaAlertPolicy {
     ) -> Bool {
         let currentLimits = snapshot.allLimits
         let missingKnown = !knownLimitIDs.subtracting(currentLimits.map(\.id)).isEmpty
-        let hasZeroRemaining = currentLimits.contains { $0.window.remainingPercent <= 0.01 }
+        let hasZeroRemaining = currentLimits.contains {
+            $0.window.isCappedByWeeklyLimit != true && $0.window.remainingPercent <= 0.01
+        }
         let hasSuddenDrops = !suddenZeroDropLimitIDs(in: snapshot, previous: previousSnapshot).isEmpty
         if previousPlanType != nil, planType == nil, hasZeroRemaining || missingKnown || hasSuddenDrops {
             return true
@@ -198,7 +202,8 @@ nonisolated enum QuotaAlertPolicy {
         guard let previous else { return [] }
         let previousByID = Dictionary(previous.allLimits.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return Set(snapshot.allLimits.compactMap { limit in
-            guard limit.window.remainingPercent <= 0.01,
+            guard limit.window.isCappedByWeeklyLimit != true,
+                  limit.window.remainingPercent <= 0.01,
                   let old = previousByID[limit.id],
                   old.window.remainingPercent >= 50
             else { return nil }
