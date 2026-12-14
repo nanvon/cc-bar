@@ -144,6 +144,13 @@ struct PopoverRootView: View {
     /// header 说"刚刷新过"、下面每个服务却挂着报错,自相矛盾;而 `lastSuccessAt`
     /// 冷启动是从缓存的 `updatedAt` 恢复的,完全离线启动也会显示"X 前已刷新"。
     private func headerSubtitle(now: Date) -> String {
+        // 额度刷新批次进行中时先显示过程,等所有 Provider 的请求结束后再显示
+        // "X 前已刷新"。用批次状态而不是 `isRefreshing`:后者还包含本地用量扫描
+        // 和 statuspage 请求,会让"刷新中"在额度已经取完后继续停留。
+        if appState.isRefreshingQuotas {
+            return tr("refreshing…", "刷新中…")
+        }
+
         let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
         let latest = states.compactMap(\.lastSuccessAt).max()
         let failing = states.contains { $0.lastError != nil }

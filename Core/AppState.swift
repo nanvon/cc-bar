@@ -437,6 +437,12 @@ final class AppState {
     /// 周期性后台刷新(Scheduler 的 quotaLoop/usageLoop)不走 `refreshNow()`,不会触发这个信号。
     var isRefreshing: Bool { refreshInFlight != nil }
 
+    /// 是否有一次额度刷新批次正在进行。手动刷新和 Scheduler 定时刷新都会经过
+    /// `refreshQuotas()`,批次在最后一个 Provider 的请求结束后退出。它不包含
+    /// `refreshNow()` 之后的本地用量扫描和 statuspage 请求,Popover 副标题用它
+    /// 判断"额度是否仍在刷新",避免把非额度请求的耗时也算进刷新中。
+    var isRefreshingQuotas: Bool { quotaRefreshBatchDepth > 0 }
+
     private var terminationRequested = false
     private var activeStateOperations = 0
     private var terminationSaveTask: Task<Void, Never>?
