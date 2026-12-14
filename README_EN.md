@@ -57,7 +57,7 @@
 
 ## ⚡ Service Support Matrix
 
-cc-bar presents two types of data: **Subscription Quotas** queried from official APIs for remaining percentages and reset times; **Local Usage** parsed from local session logs or remote telemetry, never uploading code, project data, or conversation content.
+cc-bar presents two types of data: **Subscription Quotas** queried from official APIs or official CLIs for remaining percentages and reset times; **Local Usage** parsed from local session logs or remote telemetry, never uploading code, project data, or conversation content.
 
 | Service / Tool | Quota Monitoring | Alert Notifications | Local Usage / Cost Analytics | Multi-Account | Credential Source |
 | :--- | :--- | :---: | :--- | :---: | :--- |
@@ -122,6 +122,10 @@ Upgrading to a version with the in-app updater for the first time requires manua
 ## 🔒 Data and Privacy Security
 
 Usage logs are parsed and stored locally. Quotas, Cursor remote metering, service status, pricing catalogs, and pricing rules are fetched through their respective network APIs. The app does not upload local session logs or project data.
+
+### Official Terms and Data Access Boundaries
+
+cc-bar follows each service's Terms of Service (ToS) and Acceptable Use Policy (AUP) when querying quotas, usage, subscription, and pricing data. It only uses documented official APIs, official CLIs, local read-only credentials provided by official clients, or local data the user has authorized. It does not extract client secrets, impersonate official clients, call undocumented internal endpoints, or bypass rate limits. Fields not exposed by official interfaces are not displayed—for example, Antigravity's plan name is not backfilled by calling Google's internal APIs directly.
 
 ### Credential Reading & Refresh Policy
 
