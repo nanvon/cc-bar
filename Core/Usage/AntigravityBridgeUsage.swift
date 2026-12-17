@@ -187,8 +187,9 @@ final class AntigravityBridgeUsage {
     // MARK: - 取数
 
     /// `[from, to)` 内的等值费用；缺价的请求按 0 计。
-    func cost(from: Date, to: Date) -> Decimal {
+    func cost(from: Date, to: Date, includingCarbon: Bool = true) -> Decimal {
         entries[index(of: from)..<max(index(of: from), index(of: to))]
+            .filter { CycleUsageAggregator.countsTowardAntigravityGeminiPool(model: $0.model, includesCarbon: includingCarbon) }
             .reduce(Decimal(0)) { $0 + ($1.costUSD ?? 0) }
     }
 

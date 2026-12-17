@@ -3157,10 +3157,20 @@ final class UsageService {
         })
     }
 
+    /// Antigravity 额度快照更新后同步刷新今日订阅花费（是否有独立 Carbon 池会影响归属）。
+    func refreshAntigravityTodayCost() {
+        guard let appState else { return }
+        let includesCarbon = !(appState.quotaSnapshot(for: .antigravity)?.hasIndependentAntigravityCarbonQuota ?? false)
+        appState.antigravityTodayCost = aggregator.todaySubscriptionCost(
+            for: .antigravity,
+            antigravityIncludesCarbon: includesCarbon
+        )
+    }
+
     private func publishTotals() {
         guard let appState else { return }
         appState.codexTodayCost = aggregator.todaySubscriptionCost(for: .codex)
         appState.claudeTodayCost = aggregator.todaySubscriptionCost(for: .claude)
-        appState.antigravityTodayCost = aggregator.todaySubscriptionCost(for: .antigravity)
+        refreshAntigravityTodayCost()
     }
 }

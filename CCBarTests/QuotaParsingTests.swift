@@ -3115,7 +3115,14 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(CycleUsageAggregator.cycleApp(app: .dsh, model: "agy/gemini-4-neon"), .antigravity)
         XCTAssertEqual(CycleUsageAggregator.cycleApp(app: .pi, model: "google-antigravity/gemini-4-hydrogen"), .antigravity)
         XCTAssertNil(CycleUsageAggregator.cycleApp(app: .pi, model: "antigravity/gemini-4-argon"))
-        XCTAssertNil(CycleUsageAggregator.cycleApp(app: .pi, model: "magpie/agy-cli/gemini-4-carbon"))
+        XCTAssertEqual(CycleUsageAggregator.cycleApp(app: .pi, model: "magpie/agy-cli/gemini-4-carbon"), .antigravity)
+        XCTAssertNil(
+            CycleUsageAggregator.cycleApp(
+                app: .pi,
+                model: "magpie/agy-cli/gemini-4-carbon",
+                includesAntigravityCarbon: false
+            )
+        )
         XCTAssertNil(CycleUsageAggregator.cycleApp(app: .pi, model: "antigravity/claude-sonnet-5"))
         XCTAssertNil(CycleUsageAggregator.cycleApp(app: .pi, model: "google/gemini-4-hydrogen"))
 
@@ -3194,6 +3201,185 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertTrue(CycleUsageAggregator.isBridgedAntigravityModel("magpie-anthropic/agy-cli/gemini-4-hydrogen"))
         XCTAssertFalse(CycleUsageAggregator.isBridgedAntigravityModel("antigravity/gemini-4-hydrogen"))
         XCTAssertFalse(CycleUsageAggregator.isSubscriptionUsage(app: .antigravity, model: "claude-sonnet-5-5"))
+        XCTAssertTrue(CycleUsageAggregator.isSubscriptionUsage(app: .antigravity, model: "gemini-4-carbon"))
+        XCTAssertFalse(
+            CycleUsageAggregator.isSubscriptionUsage(
+                app: .antigravity,
+                model: "gemini-4-carbon",
+                includesAntigravityCarbon: false
+            )
+        )
+    }
+
+    @MainActor
+    func testAntigravityCarbonIncludedOnlyWhenNoIndependentCarbonQuota() {
+        let sharedSnapshot = AntigravityQuotaClient.parse(root: ["groups": antigravitySummaryGroups()]).snapshot
+        XCTAssertFalse(sharedSnapshot.hasIndependentAntigravityCarbonQuota)
+
+        let independentGroups = antigravityGroupsWithArgon() + [[
+            "displayName": "Gemini 4 Carbon",
+            "buckets": [[
+                "bucketId": "gemini-carbon-wtu-weekly",
+                "displayName": "Gemini 4 Carbon Weekly Limit",
+                "window": "weekly",
+                "remainingFraction": 0.5,
+                "resetTime": "2026-11-26T03:40:17Z",
+            ]],
+        ]]
+        let independentSnapshot = AntigravityQuotaClient.parse(root: ["groups": independentGroups]).snapshot
+        XCTAssertTrue(independentSnapshot.hasIndependentAntigravityCarbonQuota)
+
+        // AntigravitySummaryGroups 的 gemini-weekly resetTime 为 2026-10-25T15:40:17Z，remaining=0.8439504（已用 > 0）。
+        let sampledAt = Date(timeIntervalSince1970: 1_792_800_000) // 2026-10-24 左右
+        var cyclePayload = QuotaCycleStore.record(
+            payload: QuotaCyclePayload(trackingStartedAt: sampledAt.addingTimeInterval(-3600)),
+            accountKey: "antigravity:primary:user@example.com",
+            app: .antigravity,
+            snapshot: sharedSnapshot,
+            source: .antigravityCLI,
+            sampledAt: sampledAt
+        )
+        let sharedWeekly = cyclePayload.records.first { $0.limitID == "gemini-weekly" }
+        XCTAssertEqual(sharedWeekly?.hasIndependentCarbonQuota, false)
+
+        cyclePayload = QuotaCycleStore.record(
+            payload: cyclePayload,
+            accountKey: "antigravity:primary:user@example.com",
+            app: .antigravity,
+            snapshot: independentSnapshot,
+            source: .antigravityCLI,
+            sampledAt: sampledAt.addingTimeInterval(300)
+        )
+        let updatedWeekly = cyclePayload.records.first { $0.limitID == "gemini-weekly" }
+        XCTAssertEqual(updatedWeekly?.hasIndependentCarbonQuota, true)
+
+        let start = Date(timeIntervalSince1970: 400_000)
+        let end = start.addingTimeInterval(7 * 24 * 3600)
+        var sharedCycle = cycleRecord(
+            id: "agy-shared", accountKey: "antigravity:primary:user@example.com", app: .antigravity,
+            start: start, end: end
+        )
+        sharedCycle.hasIndependentCarbonQuota = false
+
+        var independentCycle = cycleRecord(
+            id: "agy-independent", accountKey: "antigravity:primary:user@example.com", app: .antigravity,
+            start: start.addingTimeInterval(10 * 24 * 3600),
+            end: end.addingTimeInterval(10 * 24 * 3600)
+        )
+        independentCycle.hasIndependentCarbonQuota = true
+
+        var legacyCycle = cycleRecord(
+            id: "agy-legacy", accountKey: "antigravity:primary:user@example.com", app: .antigravity,
+            start: start.addingTimeInterval(20 * 24 * 3600),
+            end: end.addingTimeInterval(20 * 24 * 3600)
+        )
+        legacyCycle.hasIndependentCarbonQuota = nil
+
+        let segments = [
+            QuotaCycleAccountSegment(
+                id: "seg", accountKey: "antigravity:primary:user@example.com",
+                app: .antigravity, startAt: start, endAt: nil
+            ),
+        ]
+        func makeEntry(_ app: UsageApp, _ key: String, _ model: String, at ts: Date, input: Int) -> UsageEntry {
+            UsageEntry(
+                app: app,
+                conversationKey: key,
+                model: model,
+                speed: .standard,
+                day: UsageDay.startOfDay(for: ts),
+                timestamp: ts,
+                inputTokens: input,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheCreationTokens: 0,
+                costUSD: Decimal(input) / 1000,
+                costBreakdown: nil
+            )
+        }
+
+        let entries = [
+            makeEntry(.antigravity, "agy:s1", "gemini-4-neon", at: start.addingTimeInterval(600), input: 100),
+            makeEntry(.antigravity, "agy:s2", "gemini-4-carbon", at: start.addingTimeInterval(700), input: 200),
+            makeEntry(.pi, "pi:s1", "antigravity/gemini-4-carbon", at: start.addingTimeInterval(800), input: 50),
+            makeEntry(.antigravity, "agy:i1", "gemini-4-neon", at: independentCycle.startAt.addingTimeInterval(600), input: 100),
+            makeEntry(.antigravity, "agy:i2", "gemini-4-carbon", at: independentCycle.startAt.addingTimeInterval(700), input: 200),
+            makeEntry(.pi, "pi:i1", "antigravity/gemini-4-carbon", at: independentCycle.startAt.addingTimeInterval(800), input: 50),
+            makeEntry(.antigravity, "agy:l1", "gemini-4-neon", at: legacyCycle.startAt.addingTimeInterval(600), input: 100),
+            makeEntry(.antigravity, "agy:l2", "gemini-4-carbon", at: legacyCycle.startAt.addingTimeInterval(700), input: 200),
+        ]
+
+        let aggregator = CycleUsageAggregator()
+        aggregator.ingest(
+            entries: entries,
+            cycles: [sharedCycle, independentCycle, legacyCycle],
+            accountSegments: segments
+        )
+        let bridge = CycleUsageAggregator()
+        bridge.ingest(
+            entries: [
+                makeEntry(.antigravity, "agy:b1", "gemini-4-carbon", at: start.addingTimeInterval(900), input: 30),
+                makeEntry(.antigravity, "agy:b2", "gemini-4-carbon", at: independentCycle.startAt.addingTimeInterval(900), input: 30),
+            ],
+            cycles: [sharedCycle, independentCycle],
+            accountSegments: segments
+        )
+
+        let sharedAndIndependent = aggregator.summaries(
+            cycles: [sharedCycle, independentCycle, legacyCycle],
+            kind: .weekly,
+            app: .antigravity,
+            otherAgentSourcesByApp: [.antigravity: [.pi]],
+            bridgeBuckets: bridge.snapshot(),
+            bridgeCoverageStart: start,
+            antigravityHasIndependentCarbonQuota: false,
+            now: legacyCycle.endAt
+        )
+        let byID = Dictionary(uniqueKeysWithValues: sharedAndIndependent.map { ($0.cycle.id, $0.totals.inputTokens) })
+        XCTAssertEqual(byID["agy-shared"], 380, "共享池周期应计入 Carbon（自身 + 其他 Agent + Bridge）")
+        XCTAssertEqual(byID["agy-independent"], 100, "独立 Carbon 周期应排除 Carbon")
+        XCTAssertEqual(byID["agy-legacy"], 300, "旧周期按当前快照回退为共享时应计入 Carbon")
+
+        let legacyWithIndependentFallback = aggregator.summaries(
+            cycles: [legacyCycle],
+            kind: .weekly,
+            app: .antigravity,
+            otherAgentSourcesByApp: [:],
+            antigravityHasIndependentCarbonQuota: true,
+            now: legacyCycle.endAt
+        )
+        XCTAssertEqual(legacyWithIndependentFallback.first?.totals.inputTokens, 100)
+
+        let daily = UsageAggregator()
+        daily.ingest(entries)
+        XCTAssertEqual(
+            daily.subscriptionCost(for: .antigravity, from: UsageDay.startOfDay(for: start), to: end, antigravityIncludesCarbon: true),
+            Decimal(string: "0.3")
+        )
+        XCTAssertEqual(
+            daily.subscriptionCost(for: .antigravity, from: UsageDay.startOfDay(for: start), to: end, antigravityIncludesCarbon: false),
+            Decimal(string: "0.1")
+        )
+        XCTAssertEqual(
+            daily.otherAgentSubscriptionCost(
+                for: .antigravity,
+                sources: [.pi],
+                from: UsageDay.startOfDay(for: start),
+                to: end,
+                antigravityIncludesCarbon: true
+            ),
+            Decimal(string: "0.05")
+        )
+        XCTAssertEqual(
+            daily.otherAgentSubscriptionCost(
+                for: .antigravity,
+                sources: [.pi],
+                from: UsageDay.startOfDay(for: start),
+                to: end,
+                antigravityIncludesCarbon: false
+            ),
+            0
+        )
     }
 
     func testSubscriptionUsageMatchesOnlyOfficialModels() {

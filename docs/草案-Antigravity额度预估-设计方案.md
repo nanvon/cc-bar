@@ -34,7 +34,7 @@
 
 ### 3.2 用量归集（`CycleUsageAggregator`）
 
-- `cycleApp(app:model:)` 对 Antigravity 只放行计入 Gemini 共享池的模型：`gemini-*` 中除 `gemini-4-argon`、`gemini-4-carbon` 以外的模型（两者有独立周额度池）。Claude / GPT 及 `unknown` 不计入。
+- `cycleApp(app:model:)` 对 Antigravity 放行 `gemini-*` 中除 `gemini-4-argon` 以外的模型（`gemini-4-carbon` 统一入桶；展示与用满预估时按周期记录 `hasIndependentCarbonQuota` 或当前快照是否存在 `gemini-carbon-wtu-weekly` 动态决定是否计入，有独立 Carbon 池时排除，共享池时计入）。Claude / GPT 及 `unknown` 不计入。
 - 周期卡的「首个采样晚于周期起点 10 分钟即标为不完整」规则不适用于 Antigravity：周期本来就从首次消耗后才建立，起点之前没有用量。
 
 ### 3.3 扫描与重建（`UsageService`）
@@ -57,7 +57,7 @@ Antigravity 每次把变动对话整库重读，给出的是对话完整用量�
 
 | 风险 | 表现 | 处理 |
 | --- | --- | --- |
-| Argon / Carbon 请求是否也扣 Gemini 5H / WK | 若会扣，本机用量偏少，用满预估偏低 | 发一次 Argon 请求，对比前后 Gemini 5H 百分比；若会扣，只需在 `cycleApp` 里放行这两个模型 |
+| Argon / Carbon 请求是否也扣 Gemini 5H / WK | 若会扣，本机用量偏少，用满预估偏低 | Carbon 已改为按账号实际分组动态判断（无 `gemini-carbon-wtu-weekly` 时自动计入）；Argon 如未来也并入共享池可按同样方式处理 |
 | 新模型编号未收录 | 记为 `unknown`，不计入 | 补齐 `AntigravityScanner` 映射后，安全重算会补回 |
 | 其他设备 / 网页端消耗 | 官方已用比例高于本机用量，预估偏低 | 与 Codex / Claude 相同，区块说明已写「仅供参考」 |
 | 刚重置回 0% 但旧周期未到期 | 0% 采样被跳过，旧周期保持重置前的比例直到到期 | 首次产生用量时建立新周期，并截断旧周期 |

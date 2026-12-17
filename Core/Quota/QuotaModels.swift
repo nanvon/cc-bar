@@ -385,6 +385,12 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
         [primaryLimit, secondaryLimit].compactMap { $0 } + auxiliaryLimits + modelLimits
     }
 
+    /// Antigravity 是否返回了独立的 `gemini-carbon-wtu-weekly` 周额度池；
+    /// 没有独立桶时（现行 Pro / Ultra 等共享分组）Carbon 计入 Gemini 共享池。
+    var hasIndependentAntigravityCarbonQuota: Bool {
+        app == .antigravity && allLimits.contains { $0.id == "gemini-carbon-wtu-weekly" }
+    }
+
     /// 计费周期起止，由任一额度的 `resetsAt - windowSeconds` 推出。
     /// Cursor 的 Total / Auto / API 共用同一个周期，不能只认 primaryLimit：
     /// Free 账号没有可用的 plan used/limit，Total 解析为 nil，周期信息只挂在 Auto 上。

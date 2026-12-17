@@ -139,18 +139,36 @@ final class UsageAggregator {
         Array(localBuckets.values) + Array(remoteBuckets.values)
     }
 
-    func todaySubscriptionCost(for app: UsageApp, now: Date = Date()) -> Decimal {
+    func todaySubscriptionCost(
+        for app: UsageApp,
+        antigravityIncludesCarbon: Bool = true,
+        now: Date = Date()
+    ) -> Decimal {
         let today = UsageDay.startOfDay(for: now)
-        return subscriptionCost(for: app, from: today, to: today.addingTimeInterval(1))
+        return subscriptionCost(
+            for: app,
+            from: today,
+            to: today.addingTimeInterval(1),
+            antigravityIncludesCarbon: antigravityIncludesCarbon
+        )
     }
 
     /// 额度服务自己日志里的订阅用量费用（判定见 `CycleUsageAggregator.isSubscriptionUsage`），
-    /// 供弹出面板 Codex / Claude 花费使用；只读本地分区，远端分区只有 Cursor。
-    func subscriptionCost(for app: UsageApp, from: Date, to: Date) -> Decimal {
+    /// 供弹出面板 Codex / Claude / Antigravity 花费使用；只读本地分区，远端分区只有 Cursor。
+    func subscriptionCost(
+        for app: UsageApp,
+        from: Date,
+        to: Date,
+        antigravityIncludesCarbon: Bool = true
+    ) -> Decimal {
         var sum: Decimal = 0
         for b in localBuckets.values
         where b.app == app && b.day >= from && b.day < to
-            && CycleUsageAggregator.isSubscriptionUsage(app: b.app, model: b.model) {
+            && CycleUsageAggregator.isSubscriptionUsage(
+                app: b.app,
+                model: b.model,
+                includesAntigravityCarbon: antigravityIncludesCarbon
+            ) {
             sum += b.costUSD
         }
         return sum
@@ -160,12 +178,21 @@ final class UsageAggregator {
     /// 不含该服务自己的日志。
     /// - Parameter excludingBridged: 不计经 Magpie 转发的 agy 用量（已由 `AntigravityBridgeUsage` 提供）。
     func otherAgentSubscriptionCost(
-        for quotaApp: UsageApp, sources: Set<UsageApp>, from: Date, to: Date, excludingBridged: Bool = false
+        for quotaApp: UsageApp,
+        sources: Set<UsageApp>,
+        from: Date,
+        to: Date,
+        excludingBridged: Bool = false,
+        antigravityIncludesCarbon: Bool = true
     ) -> Decimal {
         var sum: Decimal = 0
         for b in localBuckets.values
         where b.app != quotaApp && sources.contains(b.app) && b.day >= from && b.day < to
-            && CycleUsageAggregator.cycleApp(app: b.app, model: b.model) == quotaApp
+            && CycleUsageAggregator.cycleApp(
+                app: b.app,
+                model: b.model,
+                includesAntigravityCarbon: antigravityIncludesCarbon
+            ) == quotaApp
             && !(excludingBridged && CycleUsageAggregator.isBridgedAntigravityModel(b.model)) {
             sum += b.costUSD
         }

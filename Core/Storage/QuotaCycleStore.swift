@@ -45,12 +45,15 @@ nonisolated struct QuotaCycleRecord: Sendable, Codable, Equatable, Identifiable 
     var allowanceSegments: [QuotaCycleAllowanceSegment]
     var source: QuotaSnapshotSource
     var boundaryQuality: QuotaCycleBoundaryQuality
+    /// Antigravity 专用：采样该周期时是否存在独立 `gemini-carbon-wtu-weekly` 池。
+    /// nil 表示旧版本落盘的周期，展示时按当前账号快照（无快照时视为共享）判定。
+    var hasIndependentCarbonQuota: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id, accountKey, app, limitID, limitKind
         case startAt, endAt, scheduledEndAt, firstSampleAt, lastSampleAt
         case latestUsedPercent, maximumUsedPercent, allowanceSegments
-        case source, boundaryQuality
+        case source, boundaryQuality, hasIndependentCarbonQuota
     }
 
     init(
@@ -67,7 +70,8 @@ nonisolated struct QuotaCycleRecord: Sendable, Codable, Equatable, Identifiable 
         latestUsedPercent: Double,
         allowanceSegments: [QuotaCycleAllowanceSegment],
         source: QuotaSnapshotSource,
-        boundaryQuality: QuotaCycleBoundaryQuality
+        boundaryQuality: QuotaCycleBoundaryQuality,
+        hasIndependentCarbonQuota: Bool? = nil
     ) {
         self.id = id
         self.accountKey = accountKey
@@ -83,6 +87,7 @@ nonisolated struct QuotaCycleRecord: Sendable, Codable, Equatable, Identifiable 
         self.allowanceSegments = allowanceSegments
         self.source = source
         self.boundaryQuality = boundaryQuality
+        self.hasIndependentCarbonQuota = hasIndependentCarbonQuota
     }
 
     init(from decoder: Decoder) throws {
@@ -117,6 +122,7 @@ nonisolated struct QuotaCycleRecord: Sendable, Codable, Equatable, Identifiable 
         )]
         source = try c.decode(QuotaSnapshotSource.self, forKey: .source)
         boundaryQuality = try c.decode(QuotaCycleBoundaryQuality.self, forKey: .boundaryQuality)
+        hasIndependentCarbonQuota = try c.decodeIfPresent(Bool.self, forKey: .hasIndependentCarbonQuota)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -135,6 +141,7 @@ nonisolated struct QuotaCycleRecord: Sendable, Codable, Equatable, Identifiable 
         try c.encode(allowanceSegments, forKey: .allowanceSegments)
         try c.encode(source, forKey: .source)
         try c.encode(boundaryQuality, forKey: .boundaryQuality)
+        try c.encodeIfPresent(hasIndependentCarbonQuota, forKey: .hasIndependentCarbonQuota)
     }
 
     var extraResetCount: Int {
@@ -426,6 +433,7 @@ enum QuotaCycleStore {
         if earlier.boundaryQuality == .observed {
             merged.boundaryQuality = .observed
         }
+        merged.hasIndependentCarbonQuota = later.hasIndependentCarbonQuota ?? earlier.hasIndependentCarbonQuota
         return merged
     }
 
@@ -491,6 +499,9 @@ enum QuotaCycleStore {
            otherLast > baseLast
         {
             merged.latestUsedPercent = other.latestUsedPercent
+            merged.hasIndependentCarbonQuota = other.hasIndependentCarbonQuota ?? merged.hasIndependentCarbonQuota
+        } else {
+            merged.hasIndependentCarbonQuota = merged.hasIndependentCarbonQuota ?? other.hasIndependentCarbonQuota
         }
         // 恢复时刻纪元取最早片段、起点以「恢复时刻 − 窗口长度」反推：
         // 重复记录的边界来自同一周期的 resetAt 漂移视图，各片只差秒/分钟级，
@@ -559,6 +570,9 @@ enum QuotaCycleStore {
             sampledAt: sampledAt
         )
         let limits = trackedLimits(in: snapshot, app: app)
+        let hasIndependentCarbon: Bool? = app == .antigravity
+            ? snapshot.hasIndependentAntigravityCarbonQuota
+            : nil
         // 不按 is_active 过滤：is_active 只表示「当前哪个限制在起约束作用」，
         // 非当前约束的窗口（如 5 小时未满时的 weekly）同样返回有效的 percent / resets_at，
         // 过滤会导致周期记录停更，页面停留在旧值。
@@ -662,6 +676,9 @@ enum QuotaCycleStore {
                 if boundaryQuality == .observed {
                     next.records[index].boundaryQuality = .observed
                 }
+                if let hasIndependentCarbon {
+                    next.records[index].hasIndependentCarbonQuota = hasIndependentCarbon
+                }
             } else {
                 closeOverlappingCycles(
                     in: &next,
@@ -690,7 +707,8 @@ enum QuotaCycleStore {
                         sampledAt: sampledAt
                     )],
                     source: source,
-                    boundaryQuality: boundaryQuality
+                    boundaryQuality: boundaryQuality,
+                    hasIndependentCarbonQuota: hasIndependentCarbon
                 ))
             }
         }

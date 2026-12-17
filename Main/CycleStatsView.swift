@@ -294,6 +294,8 @@ private extension AppState {
                 )
                 : [],
             bridgeCoverageStart: bridge.coverageStart,
+            antigravityHasIndependentCarbonQuota: quotaSnapshot(for: .antigravity)?
+                .hasIndependentAntigravityCarbonQuota ?? false,
             now: now
         )
     }

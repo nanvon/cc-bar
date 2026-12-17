@@ -2028,6 +2028,7 @@ final class AppState {
         resetPrimaryQuotaRefreshState(.antigravity)
         quotaCache.antigravity = nil
         saveQuotaCache()
+        usageService.refreshAntigravityTodayCost()
     }
 
     private func loadCursor() async {
@@ -2761,6 +2762,7 @@ final class AppState {
             recordClaudeQuotaHistory(snapshot: mergedSnapshot, sampledAt: updatedAt)
         case .antigravity:
             recordAntigravityQuotaHistory(snapshot: mergedSnapshot, sampledAt: updatedAt)
+            usageService.refreshAntigravityTodayCost()
         case .cursor, .commandCode, .opencodeGo:
             break
         }

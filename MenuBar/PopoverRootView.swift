@@ -315,6 +315,10 @@ struct PopoverRootView: View {
         appState.quotaError(for: app)
     }
 
+    private var antigravityIncludesCarbon: Bool {
+        !(appState.quotaSnapshot(for: .antigravity)?.hasIndependentAntigravityCarbonQuota ?? false)
+    }
+
     /// Cursor 额度按计费周期重置，拿得到周期时费用跟周期对齐（本期）；
     /// 其余服务及拿不到周期的 Cursor 仍按自然周（本周）。
     private func periodSpend(for app: QuotaApp) -> Decimal? {
@@ -322,20 +326,29 @@ struct PopoverRootView: View {
         let (from, to) = Self.weekBounds()
         if app == .cursor { return cursorCost(from: from, to: to) }
         guard let usageApp = app.usageApp else { return nil }
-        return appState.usageService.aggregator.subscriptionCost(for: usageApp, from: from, to: to)
+        return appState.usageService.aggregator.subscriptionCost(
+            for: usageApp,
+            from: from,
+            to: to,
+            antigravityIncludesCarbon: antigravityIncludesCarbon
+        )
             + otherAgentSubscriptionCost(for: app, from: from, to: to)
     }
 
     private func otherAgentSubscriptionCost(for app: QuotaApp, from: Date, to: Date) -> Decimal {
         guard let usageApp = app.usageApp else { return 0 }
         let bridge = appState.usageService.antigravityBridge
-        let bridgeCost = usageApp == .antigravity ? bridge.cost(from: from, to: to) : 0
+        let includesCarbon = antigravityIncludesCarbon
+        let bridgeCost = usageApp == .antigravity
+            ? bridge.cost(from: from, to: to, includingCarbon: includesCarbon)
+            : 0
         guard let sources = SettingsStore.shared.enabledCycleSubscriptionSourcesByApp[usageApp],
               !sources.isEmpty
         else { return bridgeCost }
         return bridgeCost + appState.usageService.aggregator.otherAgentSubscriptionCost(
             for: usageApp, sources: sources, from: from, to: to,
-            excludingBridged: usageApp == .antigravity && (bridge.coverageStart.map { $0 < to } ?? false)
+            excludingBridged: usageApp == .antigravity && (bridge.coverageStart.map { $0 < to } ?? false),
+            antigravityIncludesCarbon: includesCarbon
         )
     }
 

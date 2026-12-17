@@ -476,6 +476,7 @@ nonisolated struct UsageMessageLedgerPayload: Sendable, Codable, Equatable {
 /// v4（Codex）：从 `item_completed`（`UserMessage`）提取对话标题，并识别无 `history_base` 的分页分段；重建一次补齐现存日志。
 /// v5（Codex）：`thread_settings_applied` 中非 `priority` / `fast` 的 `service_tier`（含缺省及未识别值）统一按 Standard，重建一次修正历史 unknown 档位。
 /// v4（Antigravity）：剥离 `-control` 后缀，映射编排器/worker 字符串别名与 M669，重建一次补齐缺价模型。
+/// v5（Antigravity）：周期桶归集纳入 `gemini-4-carbon`（展示按周期/快照动态区分独立池与共享池），重建一次补齐现存周期桶。
 nonisolated enum UsageStatsRules {
     static let versions: [UsageApp: Int] = [
         .claude: 4,
@@ -483,7 +484,7 @@ nonisolated enum UsageStatsRules {
         .pi: 3,
         .opencode: 2,
         .dsh: 2,
-        .antigravity: 4,
+        .antigravity: 5,
     ]
 }
 
