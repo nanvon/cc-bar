@@ -57,6 +57,7 @@ enum ClaudeJSONLScanner {
         onProgress: ScanProgressCallback? = nil
     ) -> Result {
         let enumeration = JSONLDirectoryEnumerator.enumerate(at: root, minimumMtime: minimumMtime)
+        let enumerationFailed = enumeration.accessFailed || enumeration.enumerationIncomplete
         let magpie = MagpieUsageIndex.shared.snapshot(url: magpieUsageURL)
         // 续接 / 分叉对话会把原对话的消息（同一 message.id）复制进新文件。全局去重只计第一次
         // 读到的那条，所以按创建时间读文件，让消息归给原对话；增量扫描先读到原对话也是这个结果，
@@ -68,8 +69,8 @@ enum ClaudeJSONLScanner {
         var newState: [String: ScanFileState] = previous
         var entries: [UsageEntry] = []
         var linesParsed = 0
-        var failedFileCount = enumeration.accessFailed ? 1 : 0
-        var readFailures: [LogReadFailure] = enumeration.accessFailed
+        var failedFileCount = enumerationFailed ? 1 : 0
+        var readFailures: [LogReadFailure] = enumerationFailed
             ? [LogReadFailure(path: root.path, reason: .directoryUnavailable)]
             : []
         var seeds: [String: ConversationSeed] = [:]
@@ -372,10 +373,12 @@ enum ClaudeJSONLScanner {
             newState[path] = state
         }
 
-        // 删除已不存在的文件 watermark
-        let alive = Set(files.map(\.path))
-        for key in newState.keys where !alive.contains(key) {
-            newState.removeValue(forKey: key)
+        // 枚举失败时目录不等于已清空，保留旧 watermark 等待下一轮重试。
+        if !enumerationFailed {
+            let alive = Set(files.map(\.path))
+            for key in newState.keys where !alive.contains(key) {
+                newState.removeValue(forKey: key)
+            }
         }
 
         // 控制全局 seen 集合大小：按插入顺序保留最近 N 条（见 SeenIDSet）。

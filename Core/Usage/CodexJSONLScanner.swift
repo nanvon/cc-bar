@@ -107,7 +107,7 @@ enum CodexJSONLScanner {
                 minimumMtime: minimumMtime,
                 includeZstd: true
             )
-            if enumeration.accessFailed {
+            if enumeration.accessFailed || enumeration.enumerationIncomplete {
                 failedRootCount += 1
                 readFailures.append(LogReadFailure(path: root.path, reason: .directoryUnavailable))
             }
@@ -247,9 +247,12 @@ enum CodexJSONLScanner {
             }
         }
 
-        let alive = Set(files.map { conversationID(from: $0.url) ?? $0.path })
-        for key in newState.keys where !alive.contains(key) {
-            newState.removeValue(forKey: key)
+        // 任一扫描根枚举不完整时不能把缺席文件当作已删除，保留旧 watermark。
+        if failedRootCount == 0 {
+            let alive = Set(files.map { conversationID(from: $0.url) ?? $0.path })
+            for key in newState.keys where !alive.contains(key) {
+                newState.removeValue(forKey: key)
+            }
         }
 
         return Result(

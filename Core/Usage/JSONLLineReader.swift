@@ -521,16 +521,21 @@ enum JSONLDirectoryEnumerator {
         includeZstd: Bool = false
     ) -> Result {
         let fm = FileManager.default
+        let rootAttributes = try? fm.attributesOfItem(atPath: root.standardizedFileURL.path)
+        let rootIsSymbolicLink = (rootAttributes?[.type] as? FileAttributeType) == .typeSymbolicLink
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: root.path, isDirectory: &isDir) else {
-            return Result(files: [], accessFailed: false)
+            return Result(files: [], accessFailed: rootIsSymbolicLink)
         }
         guard isDir.boolValue else {
             return Result(files: [], accessFailed: true)
         }
+        // Foundation 直接枚举“根目录本身是软链接”的 URL 时可能返回 0 个文件。
+        // 先从目标目录枚举，再把文件路径映射回原根路径，保持 watermark 的路径稳定。
+        let enumerationRoot = rootIsSymbolicLink ? root.resolvingSymlinksInPath() : root
         var enumerationIncomplete = false
         guard let it = fm.enumerator(
-            at: root,
+            at: enumerationRoot,
             includingPropertiesForKeys: [
                 .isRegularFileKey,
                 .contentModificationDateKey,
@@ -547,11 +552,14 @@ enum JSONLDirectoryEnumerator {
         }
         var result: [JSONLFileDescriptor] = []
         var plainPaths: Set<String> = []
-        for case let url as URL in it {
+        for case let physicalURL as URL in it {
+            let url = rootIsSymbolicLink
+                ? logicalURL(physicalURL, resolvedRoot: enumerationRoot, originalRoot: root)
+                : physicalURL
             let compressed = includeZstd && isZstd(url)
             guard compressed || url.pathExtension.lowercased() == "jsonl" else { continue }
             if !compressed { plainPaths.insert(url.path) }
-            let values = try? url.resourceValues(forKeys: [
+            let values = try? physicalURL.resourceValues(forKeys: [
                 .contentModificationDateKey,
                 .creationDateKey,
                 .fileSizeKey,
@@ -574,5 +582,21 @@ enum JSONLDirectoryEnumerator {
             result.removeAll { $0.isZstd && plainPaths.contains(String($0.path.dropLast(".zst".count))) }
         }
         return Result(files: result, accessFailed: false, enumerationIncomplete: enumerationIncomplete)
+    }
+
+    nonisolated private static func logicalURL(
+        _ url: URL,
+        resolvedRoot: URL,
+        originalRoot: URL
+    ) -> URL {
+        let rootPath = resolvedRoot.standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let filePath = url.standardizedFileURL.path
+        guard filePath.hasPrefix(prefix) else { return url }
+        let relativePath = String(filePath.dropFirst(prefix.count))
+        let originalPath = originalRoot.path.hasSuffix("/")
+            ? String(originalRoot.path.dropLast())
+            : originalRoot.path
+        return URL(fileURLWithPath: originalPath + "/" + relativePath)
     }
 }

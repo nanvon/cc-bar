@@ -231,6 +231,135 @@ final class ScannerIncrementalTests: XCTestCase {
         XCTAssertEqual(invalidCodex.failedFileCount, 1)
     }
 
+    func testJSONLEnumeratorResolvesSymlinkRootWithLogicalPaths() throws {
+        let fileManager = FileManager.default
+        let realRoot = tempDir.appendingPathComponent("real-projects", isDirectory: true)
+        let project = realRoot.appendingPathComponent("fixture-project", isDirectory: true)
+        try fileManager.createDirectory(at: project, withIntermediateDirectories: true)
+        let physicalFile = project.appendingPathComponent("session.jsonl")
+        try Data("{}\n".utf8).write(to: physicalFile)
+        let linkRoot = tempDir.appendingPathComponent("projects", isDirectory: true)
+        try fileManager.createSymbolicLink(at: linkRoot, withDestinationURL: realRoot)
+
+        let result = JSONLDirectoryEnumerator.enumerate(at: linkRoot)
+        let expectedPath = linkRoot
+            .appendingPathComponent("fixture-project", isDirectory: true)
+            .appendingPathComponent("session.jsonl")
+            .path
+        XCTAssertFalse(result.accessFailed)
+        XCTAssertFalse(result.enumerationIncomplete)
+        XCTAssertEqual(result.files.map(\.path), [expectedPath])
+        let firstFile = try XCTUnwrap(result.files.first)
+        XCTAssertEqual(try Data(contentsOf: firstFile.url), Data("{}\n".utf8))
+
+        let danglingRoot = tempDir.appendingPathComponent("dangling-projects", isDirectory: true)
+        try fileManager.createSymbolicLink(
+            at: danglingRoot,
+            withDestinationURL: tempDir.appendingPathComponent("unmounted-volume", isDirectory: true)
+        )
+        XCTAssertTrue(JSONLDirectoryEnumerator.enumerate(at: danglingRoot).accessFailed)
+    }
+
+    func testCodexSymlinkRootsAliasingSameDirectoryCountOnceAndRetainStateWhenUnavailable() async throws {
+        let fileManager = FileManager.default
+        let realRoot = tempDir.appendingPathComponent("external-sessions", isDirectory: true)
+        try fileManager.createDirectory(at: realRoot, withIntermediateDirectories: true)
+        let id = "88888888-8888-4888-8888-888888888888"
+        _ = try copyFixture(
+            named: "codex-fast-scan",
+            to: realRoot.appendingPathComponent("rollout-2026-08-20T00-00-00-\(id).jsonl")
+        )
+        let sessionsLink = tempDir.appendingPathComponent("sessions", isDirectory: true)
+        let archivedLink = tempDir.appendingPathComponent("archived_sessions", isDirectory: true)
+        try fileManager.createSymbolicLink(at: sessionsLink, withDestinationURL: realRoot)
+        try fileManager.createSymbolicLink(at: archivedLink, withDestinationURL: realRoot)
+
+        let first = await CodexJSONLScanner.scan(
+            previous: [:],
+            roots: [sessionsLink, archivedLink],
+            indexedTitles: [:]
+        )
+        XCTAssertEqual(first.failedFileCount, 0)
+        XCTAssertEqual(first.filesScanned, 1)
+        XCTAssertEqual(first.entries.count, 3)
+        XCTAssertNotNil(first.newState[id])
+
+        let second = await CodexJSONLScanner.scan(
+            previous: first.newState,
+            roots: [sessionsLink, archivedLink],
+            indexedTitles: [:]
+        )
+        XCTAssertTrue(second.entries.isEmpty)
+        XCTAssertEqual(second.newState, first.newState)
+
+        try fileManager.moveItem(
+            at: realRoot,
+            to: tempDir.appendingPathComponent("unmounted-sessions", isDirectory: true)
+        )
+        let unavailable = await CodexJSONLScanner.scan(
+            previous: second.newState,
+            roots: [sessionsLink, archivedLink],
+            indexedTitles: [:]
+        )
+        XCTAssertEqual(unavailable.failedFileCount, 2)
+        XCTAssertEqual(unavailable.readFailures.map(\.reason), [.directoryUnavailable, .directoryUnavailable])
+        XCTAssertEqual(unavailable.newState, second.newState)
+        XCTAssertTrue(unavailable.entries.isEmpty)
+    }
+
+    func testClaudeSymlinkRootScansIncrementallyAndRetainsStateWhenUnavailable() throws {
+        let fileManager = FileManager.default
+        let realRoot = tempDir.appendingPathComponent("external-projects", isDirectory: true)
+        let container = realRoot.appendingPathComponent("fixture-project", isDirectory: true)
+        try fileManager.createDirectory(at: container, withIntermediateDirectories: true)
+        _ = try copyFixture(named: "claude-fast-scan", to: container.appendingPathComponent("session-a.jsonl"))
+        let projectsLink = tempDir.appendingPathComponent("projects", isDirectory: true)
+        try fileManager.createSymbolicLink(at: projectsLink, withDestinationURL: realRoot)
+        let index = ConversationTitleIndex.ClaudeIndex(titles: [:], projects: [:])
+
+        let first = ClaudeJSONLScanner.scan(
+            previous: [:],
+            seenMessageIds: [],
+            root: projectsLink,
+            conversationIndex: index
+        )
+        XCTAssertEqual(first.failedFileCount, 0)
+        XCTAssertEqual(first.filesScanned, 1)
+        XCTAssertFalse(first.entries.isEmpty)
+        let statePath = projectsLink
+            .appendingPathComponent("fixture-project", isDirectory: true)
+            .appendingPathComponent("session-a.jsonl")
+            .path
+        XCTAssertNotNil(first.newState[statePath])
+
+        let second = ClaudeJSONLScanner.scan(
+            previous: first.newState,
+            seenMessageIds: [],
+            root: projectsLink,
+            conversationIndex: index
+        )
+        XCTAssertTrue(second.entries.isEmpty)
+        XCTAssertEqual(second.newState, first.newState)
+
+        try fileManager.moveItem(
+            at: realRoot,
+            to: tempDir.appendingPathComponent("unmounted-projects", isDirectory: true)
+        )
+        let unavailable = ClaudeJSONLScanner.scan(
+            previous: second.newState,
+            seenMessageIds: [],
+            root: projectsLink,
+            conversationIndex: index
+        )
+        XCTAssertEqual(unavailable.failedFileCount, 1)
+        XCTAssertEqual(
+            unavailable.readFailures,
+            [LogReadFailure(path: projectsLink.path, reason: .directoryUnavailable)]
+        )
+        XCTAssertEqual(unavailable.newState, second.newState)
+        XCTAssertTrue(unavailable.entries.isEmpty)
+    }
+
     func testJSONLReadOutcomeTreatsEnumeratedThenRemovedFileAsMissing() throws {
         let root = tempDir.appendingPathComponent("enumeration-race", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -1208,6 +1337,42 @@ final class ScannerIncrementalTests: XCTestCase {
             flags: [FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)]
         ), "事件被合并时无法确定路径，按有变化处理")
         XCTAssertTrue(matcher.shouldMark(paths: [unrelated], flags: []), "路径与标志数量不一致时保守放行")
+    }
+
+    func testUsageLogWatcherTracksSymlinkTargetMountedAfterStartup() throws {
+        let fileManager = FileManager.default
+        let home = tempDir.appendingPathComponent("home", isDirectory: true)
+        let claudeDirectory = home.appendingPathComponent(".claude", isDirectory: true)
+        try fileManager.createDirectory(at: claudeDirectory, withIntermediateDirectories: true)
+        let target = tempDir
+            .appendingPathComponent("external-volume", isDirectory: true)
+            .appendingPathComponent("projects", isDirectory: true)
+        let link = claudeDirectory.appendingPathComponent("projects", isDirectory: true)
+        let beforeLink = UsageLogWatcher.candidateRoots(apps: [.claude], home: home)
+        XCTAssertFalse(beforeLink.contains(target.path), "软链接创建前不应凭空监听目标")
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: target)
+        let roots = UsageScanRoots(
+            claudeRoot: link,
+            claudeConversationIndex: { ConversationTitleIndex.ClaudeIndex(titles: [:], projects: [:]) },
+            codexRoots: [],
+            codexTitles: { [:] },
+            piRoot: home.appendingPathComponent(".pi/agent/sessions", isDirectory: true),
+            opencodeDatabaseURL: home.appendingPathComponent(".local/share/opencode/opencode.db"),
+            dshRoot: home.appendingPathComponent(".dsh/sessions", isDirectory: true)
+        )
+        let matcher = UsageLogPathMatcher.standard(roots: roots, apps: [.claude])
+        let eventFile = target.appendingPathComponent("-project/session.jsonl")
+        XCTAssertTrue(matcher.matches(eventFile.path), "启动时断链也要提前接受挂载后的真实路径事件")
+
+        let candidates = UsageLogWatcher.candidateRoots(apps: [.claude], home: home)
+        XCTAssertTrue(candidates.contains(target.path), "启动后创建的断链也要进入监听候选")
+        let beforeMount = Set(candidates.filter { fileManager.fileExists(atPath: $0) })
+        XCTAssertFalse(beforeMount.contains(target.path))
+
+        try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
+        let afterMount = Set(candidates.filter { fileManager.fileExists(atPath: $0) })
+        XCTAssertTrue(afterMount.contains(target.path))
+        XCTAssertNotEqual(afterMount, beforeMount, "目标出现后 startIfNeeded 应重建监听流")
     }
 }
 

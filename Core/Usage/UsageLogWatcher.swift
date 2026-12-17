@@ -2,6 +2,28 @@ import CoreServices
 import Foundation
 import os
 
+/// 解析软链接链的最终指向，不要求目标实际存在；断链返回预期的目标路径。
+private nonisolated func unresolvedSymlinkDestination(of url: URL) -> URL? {
+    let fileManager = FileManager.default
+    var current = url
+    var visited = Set<String>()
+    var followedLink = false
+    while visited.insert(current.path).inserted {
+        guard let destination = try? fileManager.destinationOfSymbolicLink(atPath: current.path) else {
+            return followedLink ? current : nil
+        }
+        followedLink = true
+        let next: URL
+        if destination.hasPrefix("/") {
+            next = URL(fileURLWithPath: destination)
+        } else {
+            next = URL(fileURLWithPath: destination, relativeTo: current.deletingLastPathComponent())
+        }
+        current = next.standardizedFileURL
+    }
+    return nil
+}
+
 /// FSEvents 回调跑在后台队列，用锁盒子承接，避免每个事件都往主 actor 跳一次。
 /// 初值 true：stream 尚未起来时门控直接放行。
 /// 刻意放在顶层而非嵌套进 `UsageLogWatcher`：嵌套类型会继承外层的 `@MainActor`
@@ -92,16 +114,29 @@ nonisolated struct UsageLogPathMatcher: Sendable {
                 .appendingPathComponent(database.lastPathComponent + "-wal"))
         }
         let bridgeRoots = apps.contains(.antigravity) ? roots.antigravityBridgeRoots : []
-        // FSEvents 上报的是解析过符号链接的真实路径，两种写法都收下。
-        func variants(_ urls: [URL]) -> [String] {
-            Array(Set(urls.flatMap { [$0.path, $0.resolvingSymlinksInPath().path] }))
-        }
         return UsageLogPathMatcher(
-            directories: variants(directories),
-            files: Set(variants(files)),
-            databaseDirectories: variants(AntigravityScanner.conversationDirectories(roots: antigravityRoots + bridgeRoots)),
-            dynamicAntigravityParents: variants(t3Parents)
+            directories: pathVariants(directories),
+            files: Set(pathVariants(files)),
+            databaseDirectories: pathVariants(
+                AntigravityScanner.conversationDirectories(roots: antigravityRoots + bridgeRoots)
+            ),
+            dynamicAntigravityParents: pathVariants(t3Parents)
         )
+    }
+
+    /// FSEvents 可能上报软链接路径或解析后的真实路径；断链还要保留预期目标，
+    /// 否则 App 启动时外置盘未挂载、稍后才挂载时，真实路径事件会被过滤掉。
+    static func pathVariants(_ urls: [URL]) -> [String] {
+        var paths = Set<String>()
+        for url in urls {
+            paths.insert(url.path)
+            paths.insert(url.resolvingSymlinksInPath().path)
+            if let destination = unresolvedSymlinkDestination(of: url) {
+                paths.insert(destination.path)
+                paths.insert(destination.resolvingSymlinksInPath().path)
+            }
+        }
+        return Array(paths)
     }
 
     func matches(_ path: String) -> Bool {
@@ -177,12 +212,18 @@ final class UsageLogWatcher {
     /// 各扫描器的日志根。监听的是 provider 的顶层目录而不是精确的 sessions 子目录：
     /// 子目录可能尚未创建，而 FSEvents 只监听创建 stream 时已存在的路径。
     /// 顶层目录里的无关写入由 `UsageLogPathMatcher` 按文件路径过滤掉。
-    private static func candidateRoots(apps: Set<UsageApp>) -> [String] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+    nonisolated static func candidateRoots(
+        apps: Set<UsageApp>,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [String] {
         let candidates: [(UsageApp, String)] = [
             (.claude, ".claude"),
+            (.claude, ".claude/projects"),
             (.codex, ".codex"),
+            (.codex, ".codex/sessions"),
+            (.codex, ".codex/archived_sessions"),
             (.pi, ".pi"),
+            (.pi, ".pi/agent/sessions"),
             (.opencode, ".local/share/opencode"),
             // DSH：默认根 `~/.dsh/sessions`，这里监听顶层目录（sessions 可能尚未创建）。
             (.dsh, ".dsh"),
@@ -198,9 +239,10 @@ final class UsageLogWatcher {
             // Magpie 的 agy 插件数据根。
             (.antigravity, ".local/state/magpie-agy-bridge/agy-home"),
         ]
-        return candidates.compactMap { app, path in
-            apps.contains(app) ? home.appendingPathComponent(path, isDirectory: true).path : nil
+        let urls = candidates.compactMap { app, path in
+            apps.contains(app) ? home.appendingPathComponent(path, isDirectory: true) : nil
         }
+        return UsageLogPathMatcher.pathVariants(urls)
     }
 
     func updateSources(_ apps: Set<UsageApp>) {
@@ -259,6 +301,9 @@ final class UsageLogWatcher {
         // 已在监听且没有新出现的根 → 无需重建。
         if stream != nil, existing == watchedRoots { return }
 
+        // 启动后新建软链接或稍后挂载时，除了重建 stream，
+        // 匹配规则也要重新收集解析后的目标路径。
+        changeFlag.updateMatcher(.standard(apps: enabledApps))
         stopStream()
         // context 被 FSEventStreamCreate 拷贝，栈上的临时变量即可；
         // info 指向的盒子由本单例强持有，因此 retain/release 留空。
