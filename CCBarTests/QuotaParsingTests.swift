@@ -4241,6 +4241,12 @@ final class QuotaParsingTests: XCTestCase {
         let noRest = CycleModelShareDisplay.summarize(Array(shares.prefix(2)), maxVisible: 2)
         XCTAssertEqual(noRest.visible.map(\.model), ["model-a", "model-b"])
         XCTAssertNil(noRest.otherShare)
+
+        XCTAssertEqual(CycleModelShareDisplay.shortName("claude-opus-5.5", for: .claude), "opus-5.5")
+        XCTAssertEqual(CycleModelShareDisplay.shortName("Claude-Sonnet-5", for: .claude), "Sonnet-5")
+        XCTAssertEqual(CycleModelShareDisplay.shortName("claude-", for: .claude), "claude-")
+        XCTAssertEqual(CycleModelShareDisplay.shortName("gemini-4-neon", for: .antigravity), "4-neon")
+        XCTAssertEqual(CycleModelShareDisplay.shortName("gpt-5.4", for: .codex), "gpt-5.4")
     }
 
     func testCycleSummaryDistinguishesEmptyInferredHistory() {
