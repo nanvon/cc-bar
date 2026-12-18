@@ -26,8 +26,8 @@ struct SettingsAlertsView: View {
             SettingsCard(
                 title: "Low Quota Alert",
                 chinese: "低额度提醒",
-                desc: "Checks agents with an active display location and imported Codex accounts after each successful refresh.",
-                chineseDesc: "包含已开启展示位置的额度 Agent 和导入的 Codex 账号，每次成功刷新后检查",
+                desc: "Checks agents with an active display location and imported Codex accounts after each successful refresh. Turn off the bell in Agents & Accounts to skip one agent.",
+                chineseDesc: "包含已开启展示位置的额度 Agent 和导入的 Codex 账号，每次成功刷新后检查；在「服务与账号」关闭铃铛可跳过单个服务",
                 isHighlighted: highlightedSection == "alerts-main"
             ) {
                 SettingsRow(

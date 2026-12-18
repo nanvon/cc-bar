@@ -304,7 +304,9 @@ struct PopoverRootView: View {
             periodIsBillingCycle: cursorCycleBounds(for: provider.app) != nil,
             todayCost: todayCost(for: provider.app),
             serviceStatus: serviceStatus(for: provider.app),
+            // 用量开关关闭后不再扫描该服务，费用会停在旧值，不显示。
             showsCost: provider.showsCost
+                && (provider.app.usageApp.map { SettingsStore.shared.isUsageServiceVisible($0) } ?? false)
         )
     }
 

@@ -368,6 +368,8 @@ final class AppState {
         let settings = SettingsStore.shared
         guard !isPreparingForTermination, settings.quotaAlertRuntimeVersion == observation.settingsVersion else { return nil }
         let app = observation.raw.app
+        // 设置页按服务关闭的提醒；导入的 Codex 账号跟随 Codex 的开关。
+        guard settings.isQuotaAlertEnabled(for: app) else { return nil }
         if observation.entry == "primary:\(app.rawValue)" {
             guard settings.isQuotaActive(for: app), primaryQuotaAlertVersion(for: app) == observation.entryVersion,
                   primaryQuotaAlertIdentity(for: app) == observation.identity else { return nil }

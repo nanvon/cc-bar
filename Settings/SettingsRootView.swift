@@ -173,7 +173,10 @@ struct SettingsRootView: View {
     private func sidebarIndicator(for category: SettingsCategory, settings: SettingsStore, active: Bool) -> some View {
         switch category {
         case .services:
-            let enabledQuotaCount = QuotaApp.allCases.filter { settings.isProviderEnabled($0) }.count
+            // 额度或用量任一项开着即算一个启用的服务。
+            let enabledQuotaCount = QuotaApp.allCases.filter { app in
+                settings.isProviderEnabled(app) || (app.usageApp.map { settings.isUsageServiceVisible($0) } ?? false)
+            }.count
             let enabledUsageCount = ServiceOrderItem.usageOnlyApps.filter { settings.isUsageServiceVisible($0) }.count
             let total = enabledQuotaCount + enabledUsageCount
             if total > 0 {
@@ -245,7 +248,12 @@ struct SettingsRootView: View {
                         categoryView(settings: settings)
                     }
                 }
-                .frame(maxWidth: SettingsLayout.contentMaxWidth, alignment: .topLeading)
+                .frame(
+                    maxWidth: !isSearching && selectedCategory == .services
+                        ? SettingsLayout.servicesContentMaxWidth
+                        : SettingsLayout.contentMaxWidth,
+                    alignment: .topLeading
+                )
                 .padding(.horizontal, 36)
                 .padding(.vertical, 28)
                 .frame(maxWidth: .infinity, alignment: .top)
@@ -274,6 +282,7 @@ struct SettingsRootView: View {
                 settings: settings,
                 highlightedSection: highlightedSection,
                 onOpenDisplaySettings: { jump(to: .display, section: "display-floating") },
+                onOpenAlertsSettings: { jump(to: .alerts, section: "alerts-main") },
                 onShowCodexResetCredits: { showCodexResetCreditsSheet = true },
                 onShowCommandCodeSheet: { showCommandCodeSheet = true },
                 onShowOpenCodeGoSheet: { showOpenCodeGoSheet = true }

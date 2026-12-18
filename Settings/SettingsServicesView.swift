@@ -7,6 +7,7 @@ struct SettingsServicesView: View {
     let settings: SettingsStore
     let highlightedSection: String?
     let onOpenDisplaySettings: () -> Void
+    let onOpenAlertsSettings: () -> Void
     let onShowCodexResetCredits: () -> Void
     let onShowCommandCodeSheet: () -> Void
     let onShowOpenCodeGoSheet: () -> Void
@@ -17,7 +18,7 @@ struct SettingsServicesView: View {
         let entries = serviceEntries(settings: settings)
         let inUse = entries.filter(\.isDetected)
         let others = entries.filter { !$0.isDetected }
-        let enabledCount = inUse.filter { $0.isEnabled.wrappedValue }.count
+        let enabledCount = inUse.filter(\.isActive).count
 
         VStack(alignment: .leading, spacing: SettingsLayout.sectionSpacing) {
             SettingsPageHeader(category: .services) {
@@ -38,7 +39,7 @@ struct SettingsServicesView: View {
                 if inUse.isEmpty {
                     emptyDetectedState
                 } else {
-                    serviceRows(inUse, floatingHUDGloballyEnabled: settings.floatingEnabled)
+                    serviceRows(inUse)
                 }
             }
             .id("services-detected")
@@ -83,7 +84,7 @@ struct SettingsServicesView: View {
 
                     if showUndetected {
                         VStack(spacing: 0) {
-                            serviceRows(others, floatingHUDGloballyEnabled: settings.floatingEnabled)
+                            serviceRows(others)
                         }
                         .ccPanel(cornerRadius: 12)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -116,7 +117,7 @@ struct SettingsServicesView: View {
     // MARK: - Rows & Reorder
 
     @ViewBuilder
-    private func serviceRows(_ entries: [ServiceEntry], floatingHUDGloballyEnabled: Bool) -> some View {
+    private func serviceRows(_ entries: [ServiceEntry]) -> some View {
         let byID = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         ReorderableStack(
             ids: entries.map(\.id),
@@ -125,7 +126,7 @@ struct SettingsServicesView: View {
             onMove: commitServiceMove
         ) { id, reorder in
             if let entry = byID[id] {
-                serviceBlock(entry, reorder: reorder, floatingHUDGloballyEnabled: floatingHUDGloballyEnabled)
+                serviceBlock(entry, reorder: reorder)
             }
         }
     }
@@ -151,15 +152,16 @@ struct SettingsServicesView: View {
     @ViewBuilder
     private func serviceBlock(
         _ entry: ServiceEntry,
-        reorder: ReorderRowState,
-        floatingHUDGloballyEnabled: Bool
+        reorder: ReorderRowState
     ) -> some View {
         VStack(spacing: 0) {
             ServiceRowView(
                 entry: entry,
-                floatingHUDGloballyEnabled: floatingHUDGloballyEnabled,
+                floatingHUDGloballyEnabled: settings.floatingEnabled,
+                alertsGloballyEnabled: settings.quotaAlertsEnabled,
                 isReorderLifted: reorder.isLifted,
-                onOpenDisplaySettings: onOpenDisplaySettings
+                onOpenDisplaySettings: onOpenDisplaySettings,
+                onOpenAlertsSettings: onOpenAlertsSettings
             )
             .reorderDragSource(reorder)
 
@@ -171,19 +173,13 @@ struct SettingsServicesView: View {
 
     // MARK: - Bindings
 
-    private func serviceEnabledBinding(for app: QuotaApp, settings: SettingsStore) -> Binding<Bool> {
+    private func quotaEnabledBinding(for app: QuotaApp, settings: SettingsStore) -> Binding<Bool> {
         Binding(
             get: { settings.isProviderEnabled(app) },
             set: { newValue in
                 let wasActive = settings.isQuotaActive(for: app)
-                settings.setServiceEnabled(newValue, for: app)
-                if let usageApp = app.usageApp, usageApp != .cursor {
-                    Task { await appState.usageService.localUsageSettingsDidChange(app: usageApp, enabled: newValue) }
-                }
+                settings.setProviderEnabled(newValue, for: app)
                 appState.handleQuotaActivityChange(for: app, wasActive: wasActive)
-                if newValue, app == .cursor, !settings.isQuotaActive(for: .cursor) {
-                    Task { await appState.refreshQuotas(reason: .userInitiated) }
-                }
             }
         )
     }
@@ -222,12 +218,42 @@ struct SettingsServicesView: View {
         )
     }
 
-    private func usageStatsBinding(for usageApp: UsageApp, settings: SettingsStore) -> Binding<Bool> {
+    private func quotaPageBinding(for app: QuotaApp, settings: SettingsStore) -> Binding<Bool> {
+        Binding(
+            get: { settings.isProviderShownInQuotaPage(app) },
+            set: { newValue in
+                let wasActive = settings.isQuotaActive(for: app)
+                settings.setProviderShownInQuotaPage(newValue, for: app)
+                appState.handleQuotaActivityChange(for: app, wasActive: wasActive)
+            }
+        )
+    }
+
+    private func alertBinding(for app: QuotaApp, settings: SettingsStore) -> Binding<Bool> {
+        Binding(
+            get: { settings.isQuotaAlertEnabled(for: app) },
+            set: { newValue in
+                settings.setQuotaAlertEnabled(newValue, for: app)
+                if !newValue {
+                    appState.quotaNotifications.removeNotifications(
+                        accountKey: QuotaAlertIdentity.digest(["primary:\(app.rawValue)"])
+                    )
+                }
+            }
+        )
+    }
+
+    /// 用量开关：本机服务开关扫描与统计；Cursor 开关远端用量拉取，打开时立即拉一次。
+    private func usageEnabledBinding(for usageApp: UsageApp, settings: SettingsStore) -> Binding<Bool> {
         Binding(
             get: { settings.isUsageServiceVisible(usageApp) },
             set: { enabled in
                 settings.setUsageServiceVisible(enabled, for: usageApp)
-                Task { await appState.usageService.localUsageSettingsDidChange(app: usageApp, enabled: enabled) }
+                if usageApp == .cursor {
+                    if enabled { Task { await appState.refreshQuotas(reason: .userInitiated) } }
+                } else {
+                    Task { await appState.usageService.localUsageSettingsDidChange(app: usageApp, enabled: enabled) }
+                }
             }
         )
     }
@@ -357,17 +383,10 @@ struct SettingsServicesView: View {
         if let offHint = offHint(for: app), !settings.isProviderEnabled(app) {
             sourceLines.append(offHint)
         } else if settings.isProviderEnabled(app) && !settings.isQuotaActive(for: app) {
-            sourceLines.append(
-                app.usageApp != nil
-                    ? tr(
-                        "Online quota refresh and alerts are paused while all display locations are off. Usage statistics stay active.",
-                        "展示位置全部关闭，已暂停在线额度刷新与提醒；用量统计仍照常运行。"
-                    )
-                    : tr(
-                        "Online quota refresh and alerts are paused while all display locations are off.",
-                        "展示位置全部关闭，已暂停在线额度刷新与提醒。"
-                    )
-            )
+            sourceLines.append(tr(
+                "Online quota refresh and alerts are paused while all display locations are off.",
+                "展示位置全部关闭，已暂停在线额度刷新与提醒。"
+            ))
         }
         if claudeDesktopDenied {
             isDetected = true
@@ -452,11 +471,15 @@ struct SettingsServicesView: View {
             connectAction: connectAction,
             sourceLines: sourceLines,
             actions: actions,
-            isEnabled: serviceEnabledBinding(for: app, settings: settings),
-            toggleHelp: toggleHelp(for: app),
+            quotaEnabled: quotaEnabledBinding(for: app, settings: settings),
+            quotaToggleHelp: quotaToggleHelp(for: app),
+            usageEnabled: app.usageApp.map { usageEnabledBinding(for: $0, settings: settings) },
+            usageToggleHelp: app.usageApp.map(usageToggleHelp(for:)) ?? "",
             showInMenuBar: provider.supportsMenuBar ? menuBarBinding(for: app, settings: settings) : nil,
             showInPopover: provider.supportsPopover ? popoverBinding(for: app, settings: settings) : nil,
-            showInFloatingHUD: provider.supportsFloatingHUD ? floatingBinding(for: app, settings: settings) : nil
+            showInFloatingHUD: provider.supportsFloatingHUD ? floatingBinding(for: app, settings: settings) : nil,
+            showInQuotaPage: provider.supportsQuotaPage ? quotaPageBinding(for: app, settings: settings) : nil,
+            alertsEnabled: alertBinding(for: app, settings: settings)
         )
     }
 
@@ -511,26 +534,41 @@ struct SettingsServicesView: View {
             connectAction: nil,
             sourceLines: [source],
             actions: [],
-            isEnabled: usageStatsBinding(for: app, settings: settings),
-            toggleHelp: defaultToggleHelp,
+            quotaEnabled: nil,
+            quotaToggleHelp: "",
+            usageEnabled: usageEnabledBinding(for: app, settings: settings),
+            usageToggleHelp: usageToggleHelp(for: app),
             showInMenuBar: nil,
             showInPopover: nil,
-            showInFloatingHUD: nil
+            showInFloatingHUD: nil,
+            showInQuotaPage: nil,
+            alertsEnabled: nil
         )
     }
 
-    private var defaultToggleHelp: String {
-        tr(
-            "Turning off stops updates and hides this agent's data. Saved usage is kept.",
-            "关闭后停止更新并隐藏该 Agent 的数据，已保存的用量会保留"
-        )
-    }
-
-    private func toggleHelp(for app: QuotaApp) -> String {
-        guard app == .antigravity else { return defaultToggleHelp }
+    private func quotaToggleHelp(for app: QuotaApp) -> String {
+        guard app == .antigravity else {
+            return tr(
+                "Turning off stops quota checks and removes this agent from every display location.",
+                "关闭后停止查询额度，各展示位置不再显示该服务"
+            )
+        }
         return tr(
-            "When on, checks quota via the official agy CLI (/usage, at least 5 min apart) and reads local chats only—no direct Google API calls or token renewal. Turning off stops updates and hides data; saved usage is kept.",
-            "开启后仅通过官方 agy CLI（/usage，最短间隔 5 分钟）低频查额度，并只读本地对话统计（不直连 Google、不自刷令牌）；关闭后停止更新并隐藏数据，已保存用量会保留。"
+            "When on, checks quota only via the official agy CLI (/usage, at least 5 min apart)—no direct Google API calls or token renewal. Turning off stops quota checks.",
+            "开启后仅通过官方 agy CLI（/usage，最短间隔 5 分钟）低频查额度，不直连 Google、不自刷令牌；关闭后停止查询额度"
+        )
+    }
+
+    private func usageToggleHelp(for app: UsageApp) -> String {
+        if app == .cursor {
+            return tr(
+                "Turning off stops fetching Cursor usage online and hides it from Statistics and Popover spend. Saved usage is kept.",
+                "关闭后停止联网读取 Cursor 用量，统计页和弹出面板费用不再显示；已保存的用量会保留"
+            )
+        }
+        return tr(
+            "Turning off stops reading local conversation records; Statistics, Popover spend and quota estimates no longer include this agent. Saved usage is kept.",
+            "关闭后停止读取本机对话记录，统计页、弹出面板费用和额度用满预估不再包含该服务；已保存的用量会保留"
         )
     }
 
@@ -577,15 +615,15 @@ struct SettingsServicesView: View {
     private func offHint(for app: QuotaApp) -> String? {
         switch app {
         case .antigravity:
-            tr("Turning on checks quota via the official agy CLI (/usage, at least 5 min apart) and reads local Antigravity conversation records.",
-               "开启后将通过官方 agy CLI（/usage，间隔不少于 5 分钟）低频查询额度，并只读统计本机 Antigravity 对话用量。")
+            tr("Turning on Quota checks quota via the official agy CLI (/usage, at least 5 min apart).",
+               "打开「额度」后将通过官方 agy CLI（/usage，间隔不少于 5 分钟）低频查询额度。")
         case .cursor:
-            tr("Turning on reads Cursor's sign-in to fetch quota and usage online.",
-               "开启后会读取 Cursor 的登录状态，联网查询额度和用量。")
+            tr("Turning on Quota reads Cursor's sign-in to fetch quota online; Usage fetches usage records online.",
+               "打开「额度」会读取 Cursor 的登录状态联网查询额度；打开「用量」会联网读取用量记录。")
         case .commandCode:
-            tr("Turning on fetches Command Code quota online.", "开启后会联网查询 Command Code 额度。")
+            tr("Turning on Quota fetches Command Code quota online.", "打开「额度」后会联网查询 Command Code 额度。")
         case .opencodeGo:
-            tr("Turning on fetches OpenCode Go quota online.", "开启后会联网查询 OpenCode Go 额度。")
+            tr("Turning on Quota fetches OpenCode Go quota online.", "打开「额度」后会联网查询 OpenCode Go 额度。")
         default:
             nil
         }
@@ -625,15 +663,11 @@ private struct ServiceListCard<Content: View>: View {
                 }
                 Spacer(minLength: 8)
                 if showColumnHeader {
-                    Text(tr("Display in", "展示位置"))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: ServiceRowMetrics.destinationsWidth, alignment: .center)
+                    columnHeader(tr("Display in", "展示位置"), width: ServiceRowMetrics.destinationsWidth)
+                    columnHeader(tr("Alerts", "提醒"), width: ServiceRowMetrics.alert)
                     Color.clear.frame(width: ServiceRowMetrics.info, height: 1)
-                    Text(tr("Active", "启用"))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: ServiceRowMetrics.toggle, alignment: .center)
+                    columnHeader(tr("Quota", "额度"), width: ServiceRowMetrics.toggle)
+                    columnHeader(tr("Usage", "用量"), width: ServiceRowMetrics.toggle)
                 }
             }
             .padding(.leading, SettingsLayout.cardHorizontalPadding)
@@ -654,6 +688,15 @@ private struct ServiceListCard<Content: View>: View {
                     .animation(.easeInOut(duration: 0.25), value: isHighlighted)
             )
         }
+    }
+
+    private func columnHeader(_ text: String, width: CGFloat) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(.tertiary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .frame(width: width, alignment: .center)
     }
 }
 
@@ -678,11 +721,21 @@ private struct ServiceEntry: Identifiable {
     let connectAction: ServiceAction?
     let sourceLines: [String]
     let actions: [ServiceAction]
-    let isEnabled: Binding<Bool>
-    let toggleHelp: String
+    /// 额度开关；只有用量的服务（Pi / OpenCode / DSH）为 nil。
+    let quotaEnabled: Binding<Bool>?
+    let quotaToggleHelp: String
+    /// 用量开关；没有用量数据的服务（Command Code / OpenCode Go）为 nil。
+    let usageEnabled: Binding<Bool>?
+    let usageToggleHelp: String
     let showInMenuBar: Binding<Bool>?
     let showInPopover: Binding<Bool>?
     let showInFloatingHUD: Binding<Bool>?
+    let showInQuotaPage: Binding<Bool>?
+    let alertsEnabled: Binding<Bool>?
+
+    var isQuotaOn: Bool { quotaEnabled?.wrappedValue ?? false }
+    /// 额度或用量任一项开着即算启用。
+    var isActive: Bool { isQuotaOn || (usageEnabled?.wrappedValue ?? false) }
 }
 
 private struct ServiceAction {
@@ -701,12 +754,15 @@ private enum LocalRecordState: Equatable {
 private struct ServiceRowView: View {
     let entry: ServiceEntry
     let floatingHUDGloballyEnabled: Bool
+    let alertsGloballyEnabled: Bool
     var isReorderLifted = false
     let onOpenDisplaySettings: () -> Void
+    let onOpenAlertsSettings: () -> Void
 
     @State private var showInfoPopover = false
 
-    private var isEnabled: Bool { entry.isEnabled.wrappedValue }
+    /// 展示位与提醒只跟额度开关走。
+    private var isQuotaOn: Bool { entry.isQuotaOn }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -722,7 +778,7 @@ private struct ServiceRowView: View {
                 logoSize: 19,
                 cornerRadius: 8.5
             )
-            .opacity(entry.isDetected ? (isEnabled ? 1 : 0.6) : 0.42)
+            .opacity(entry.isDetected ? (entry.isActive ? 1 : 0.6) : 0.42)
             .padding(.trailing, ServiceRowMetrics.tileGap)
 
             VStack(alignment: .leading, spacing: 3) {
@@ -787,7 +843,7 @@ private struct ServiceRowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, 8)
 
-            // 菜单栏、弹出面板与悬浮窗展示位按钮（等宽对齐列头）
+            // 菜单栏、弹出面板、悬浮窗与额度页展示位按钮（等宽对齐列头）
             HStack(spacing: ServiceRowMetrics.destinationItemGap) {
                 destinationToggle(
                     binding: entry.showInMenuBar,
@@ -810,21 +866,38 @@ private struct ServiceRowView: View {
                     unavailable: !floatingHUDGloballyEnabled,
                     unavailableMessage: floatingDisabledHelp
                 )
+                destinationToggle(
+                    binding: entry.showInQuotaPage,
+                    label: tr("Quota", "额度页"),
+                    accessibilityName: tr("Quota page", "额度页"),
+                    unavailable: false,
+                    unavailableMessage: nil
+                )
             }
             .frame(width: ServiceRowMetrics.destinationsWidth, alignment: .center)
-            .opacity(isEnabled ? 1 : 0.38)
+            .opacity(isQuotaOn ? 1 : 0.38)
+
+            Group {
+                if let alerts = entry.alertsEnabled {
+                    AlertBellToggle(
+                        title: entry.title,
+                        isOn: alerts,
+                        disabled: !isQuotaOn,
+                        globallyEnabled: alertsGloballyEnabled,
+                        onOpenAlertsSettings: onOpenAlertsSettings
+                    )
+                    .opacity(isQuotaOn ? 1 : 0.38)
+                } else {
+                    Color.clear.frame(height: 22)
+                }
+            }
+            .frame(width: ServiceRowMetrics.alert, alignment: .center)
 
             ServiceInfoButton(entry: entry, isPresented: $showInfoPopover)
                 .frame(width: ServiceRowMetrics.info, alignment: .center)
 
-            Toggle(entry.title, isOn: entry.isEnabled)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(.green)
-                .fixedSize()
-                .help(entry.toggleHelp)
-                .frame(width: ServiceRowMetrics.toggle, alignment: .center)
+            switchColumn(entry.quotaEnabled, name: tr("Quota", "额度"), help: entry.quotaToggleHelp)
+            switchColumn(entry.usageEnabled, name: tr("Usage", "用量"), help: entry.usageToggleHelp)
         }
         .padding(.leading, ServiceRowMetrics.leadingPadding)
         .padding(.trailing, ServiceRowMetrics.trailingPadding)
@@ -832,8 +905,26 @@ private struct ServiceRowView: View {
         .frame(minHeight: 58)
     }
 
+    @ViewBuilder
+    private func switchColumn(_ binding: Binding<Bool>?, name: String, help: String) -> some View {
+        Group {
+            if let binding {
+                Toggle("\(entry.title) \(name)", isOn: binding)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(.green)
+                    .fixedSize()
+                    .help(help)
+            } else {
+                Color.clear.frame(height: 1)
+            }
+        }
+        .frame(width: ServiceRowMetrics.toggle, alignment: .center)
+    }
+
     private var floatingDisabledHelp: String? {
-        guard isEnabled, !floatingHUDGloballyEnabled else { return nil }
+        guard isQuotaOn, !floatingHUDGloballyEnabled else { return nil }
         return tr("Floating HUD is currently turned off in Display & Privacy.", "桌面悬浮窗当前处于关闭状态，需先在「显示与隐私」中开启。")
     }
 
@@ -850,9 +941,9 @@ private struct ServiceRowView: View {
                 label: label,
                 accessibilityTitle: "\(entry.title) \(accessibilityName)",
                 isOn: binding,
-                disabled: !isEnabled || unavailable,
+                disabled: !isQuotaOn || unavailable,
                 unavailableMessage: unavailableMessage,
-                onOpenDisplaySettings: unavailable && isEnabled ? onOpenDisplaySettings : nil
+                onOpenDisplaySettings: unavailable && isQuotaOn ? onOpenDisplaySettings : nil
             )
         } else {
             Color.clear
@@ -935,6 +1026,71 @@ private struct DestinationChipToggle: View {
         } else {
             btn.pointingHandCursor()
         }
+    }
+}
+
+// MARK: - Alert Bell Toggle
+
+/// 按服务的低额度提醒开关。全局提醒关闭时显示划线铃铛，点击说明并引导去「提醒」页开启。
+private struct AlertBellToggle: View {
+    let title: String
+    @Binding var isOn: Bool
+    var disabled: Bool
+    var globallyEnabled: Bool
+    let onOpenAlertsSettings: () -> Void
+
+    @State private var showHintPopover = false
+
+    var body: some View {
+        let active = isOn && globallyEnabled && !disabled
+        Button {
+            guard !disabled else { return }
+            if globallyEnabled {
+                isOn.toggle()
+            } else {
+                showHintPopover = true
+            }
+        } label: {
+            Image(systemName: active ? "bell.fill" : "bell.slash")
+                .font(.system(size: 12))
+                .foregroundStyle(active ? Color.accentColor : Color.secondary.opacity(globallyEnabled ? 0.85 : 0.5))
+                .frame(width: 26, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(disabled)
+        .pointingHandCursor()
+        .accessibilityLabel(tr("\(title) low quota alerts", "\(title) 低额度提醒"))
+        .accessibilityValue(active ? tr("On", "已开启") : tr("Off", "已关闭"))
+        .help(helpText)
+        .popover(isPresented: $showHintPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(tr(
+                    "Quota alerts are turned off. Turn them on in Alerts first.",
+                    "额度提醒未开启，需先在「提醒」中开启。"
+                ))
+                .font(.system(size: 11))
+                .fixedSize(horizontal: false, vertical: true)
+                Button(tr("Go to Alerts →", "前往「提醒」开启 →")) {
+                    showHintPopover = false
+                    onOpenAlertsSettings()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(12)
+            .frame(width: 240, alignment: .leading)
+        }
+    }
+
+    private var helpText: String {
+        if !globallyEnabled {
+            return tr("Quota alerts are turned off in Alerts.", "额度提醒未在「提醒」中开启")
+        }
+        return isOn
+            ? tr("Low quota alerts on for \(title)", "\(title) 低额度提醒：已开启")
+            : tr("Low quota alerts off for \(title)", "\(title) 低额度提醒：已关闭")
     }
 }
 

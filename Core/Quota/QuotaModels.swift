@@ -35,6 +35,16 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
 
     var id: QuotaApp { app }
 
+    /// 主窗口额度页（当前周期卡、历史周期、额度变化）只覆盖有 5 小时 / 周额度周期的服务。
+    var supportsQuotaPage: Bool { Self.supportsQuotaPage(app) }
+
+    static func supportsQuotaPage(_ app: QuotaApp) -> Bool {
+        switch app {
+        case .codex, .claude, .antigravity: true
+        case .cursor, .commandCode, .opencodeGo: false
+        }
+    }
+
     static let allProviders: [QuotaProviderDescriptor] = [
         QuotaProviderDescriptor(
             app: .codex,

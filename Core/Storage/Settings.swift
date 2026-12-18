@@ -100,12 +100,25 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
     var menuBar: Bool
     var popover: Bool
     var floatingHUD: Bool
+    /// 主窗口「额度」页。只有提供额度周期的服务（`QuotaProviderDescriptor.supportsQuotaPage`）读它。
+    var quotaPage: Bool
+    /// 该服务的低额度提醒；全局「开启额度提醒」打开时才生效。
+    var alerts: Bool
 
-    init(enabled: Bool, menuBar: Bool, popover: Bool = true, floatingHUD: Bool) {
+    init(
+        enabled: Bool,
+        menuBar: Bool,
+        popover: Bool = true,
+        floatingHUD: Bool,
+        quotaPage: Bool = true,
+        alerts: Bool = true
+    ) {
         self.enabled = enabled
         self.menuBar = menuBar
         self.popover = popover
         self.floatingHUD = floatingHUD
+        self.quotaPage = quotaPage
+        self.alerts = alerts
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -113,6 +126,8 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
         case menuBar
         case popover
         case floatingHUD
+        case quotaPage
+        case alerts
     }
 
     init(from decoder: Decoder) throws {
@@ -121,6 +136,8 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
         menuBar = try container.decode(Bool.self, forKey: .menuBar)
         popover = try container.decodeIfPresent(Bool.self, forKey: .popover) ?? true
         floatingHUD = try container.decode(Bool.self, forKey: .floatingHUD)
+        quotaPage = try container.decodeIfPresent(Bool.self, forKey: .quotaPage) ?? true
+        alerts = try container.decodeIfPresent(Bool.self, forKey: .alerts) ?? true
     }
 
     static let enabledByDefault = ProviderDisplaySettings(
@@ -220,19 +237,17 @@ final class SettingsStore {
 
     private let defaults: UserDefaults
 
-    // 主 Provider 的全局 / 菜单栏 / 弹出面板 / 悬浮窗显示配置。
+    // 主 Provider 的额度开关、菜单栏 / 弹出面板 / 悬浮窗 / 额度页展示位与按服务提醒。
     // 统一按 QuotaApp 索引，新增 Provider 时不再扩平行字段。
     var providerDisplaySettings: [QuotaApp: ProviderDisplaySettings] {
         didSet {
             saveProviderDisplaySettings()
             if QuotaApp.allCases.contains(where: {
-                Self.isQuotaActive(
-                    oldValue[$0, default: .defaults(for: $0)],
-                    floatingEnabled: floatingEnabled
-                ) != Self.isQuotaActive(
-                    providerDisplaySettings[$0, default: .defaults(for: $0)],
-                    floatingEnabled: floatingEnabled
-                )
+                let old = oldValue[$0, default: .defaults(for: $0)]
+                let new = providerDisplaySettings[$0, default: .defaults(for: $0)]
+                return Self.isQuotaActive(old, app: $0, floatingEnabled: floatingEnabled)
+                    != Self.isQuotaActive(new, app: $0, floatingEnabled: floatingEnabled)
+                    || old.alerts != new.alerts
             }) {
                 quotaAlertRuntimeVersion &+= 1
             }
@@ -304,8 +319,8 @@ final class SettingsStore {
             if oldValue != floatingEnabled,
                QuotaApp.allCases.contains(where: {
                    let display = providerDisplaySettings[$0, default: .defaults(for: $0)]
-                   return Self.isQuotaActive(display, floatingEnabled: oldValue)
-                       != Self.isQuotaActive(display, floatingEnabled: floatingEnabled)
+                   return Self.isQuotaActive(display, app: $0, floatingEnabled: oldValue)
+                       != Self.isQuotaActive(display, app: $0, floatingEnabled: floatingEnabled)
                })
             {
                 quotaAlertRuntimeVersion &+= 1
@@ -559,7 +574,12 @@ final class SettingsStore {
         commandCodeCredentialPreference = CommandCodeCredentialPreference(rawValue: ccpRaw) ?? .automatic
         let ogpRaw = defaults.string(forKey: Keys.opencodeGoCredentialPreference) ?? OpenCodeGoCredentialPreference.automatic.rawValue
         opencodeGoCredentialPreference = OpenCodeGoCredentialPreference(rawValue: ogpRaw) ?? .automatic
-        Self.mergeServiceSwitches(providers: &providerDisplaySettings, usage: &usageServiceVisibility)
+        Self.reconcileServiceSwitches(
+            providers: &providerDisplaySettings,
+            usage: &usageServiceVisibility,
+            floatingEnabled: floatingEnabled,
+            defaults: defaults
+        )
         saveProviderDisplaySettings()
         saveServiceOrder()
         saveUsageServiceVisibility()
@@ -655,8 +675,8 @@ final class SettingsStore {
         providerDisplaySettings[app, default: .defaults(for: app)].enabled
     }
 
-    /// 设置页「开启」开关：一个服务一个开关，同时管额度（Provider）和用量（统计服务）。
-    /// 额度相关调用方仍读 `isProviderEnabled`，统计页仍读 `isUsageServiceVisible`，两边由这里保持一致。
+    /// 同时打开或关闭一个服务的额度和用量。设置页的「额度」「用量」是两个独立开关，
+    /// 这里只给引导页和首次启动收敛默认值这类「整体开 / 关一个服务」的入口使用。
     func setServiceEnabled(_ enabled: Bool, for app: QuotaApp) {
         setProviderEnabled(enabled, for: app)
         if let usageApp = app.usageApp {
@@ -664,23 +684,39 @@ final class SettingsStore {
         }
     }
 
-    /// 旧版额度开关和统计开关可以分开设置。合并成一个开关后，两者不一致时按
-    /// 「任一项开着就算开启」处理，避免用户已有的额度卡片或统计数据突然看不到。
-    /// 每次启动都跑一遍；两项一致时不改动，结果幂等。
-    private static func mergeServiceSwitches(
+    /// 额度开关与用量开关的启动整理。
+    ///
+    /// - 新接入用量的服务还没有用量开关记录时跟随额度开关（Cursor 默认关），不把已关闭的服务重新打开。
+    /// - 曾有一段版本把两者合并成一个开关，每次启动按「任一项开着就算开启」对齐。拆回两个开关后，
+    ///   这次对齐只在第一次启动时再做一次（`Keys.serviceSwitchesSplit`），之后两者各自保存，不再互相改写。
+    /// - 同一次升级新增了「额度页」展示位（默认开，且计入 `isQuotaActive`）。升级前把菜单栏、弹出面板、
+    ///   悬浮窗都关掉的服务处于「暂停在线额度」状态，这里把它的额度页也关掉，避免升级后额度刷新被悄悄恢复。
+    private static func reconcileServiceSwitches(
         providers: inout [QuotaApp: ProviderDisplaySettings],
-        usage: inout [UsageApp: Bool]
+        usage: inout [UsageApp: Bool],
+        floatingEnabled: Bool,
+        defaults: UserDefaults
     ) {
+        let alreadySplit = defaults.bool(forKey: Keys.serviceSwitchesSplit)
         for app in QuotaApp.allCases {
-            guard let usageApp = app.usageApp else { continue }
             var settings = providers[app, default: .defaults(for: app)]
-            // 新接入用量的服务还没有统计开关记录时跟随额度开关，不把已关闭的服务重新打开。
-            let visible = usage[usageApp] ?? (usageApp == .cursor ? false : settings.enabled)
-            let merged = settings.enabled || visible
-            settings.enabled = merged
+            if !alreadySplit, !settings.menuBar, !settings.popover, !(floatingEnabled && settings.floatingHUD) {
+                settings.quotaPage = false
+            }
+            if let usageApp = app.usageApp {
+                if let visible = usage[usageApp] {
+                    if !alreadySplit {
+                        let merged = settings.enabled || visible
+                        settings.enabled = merged
+                        usage[usageApp] = merged
+                    }
+                } else {
+                    usage[usageApp] = usageApp == .cursor ? false : settings.enabled
+                }
+            }
             providers[app] = settings
-            usage[usageApp] = merged
         }
+        defaults.set(true, forKey: Keys.serviceSwitchesSplit)
     }
 
     func setProviderEnabled(_ enabled: Bool, for app: QuotaApp) {
@@ -719,6 +755,32 @@ final class SettingsStore {
         providerDisplaySettings[app] = settings
     }
 
+    func isProviderShownInQuotaPage(_ app: QuotaApp) -> Bool {
+        providerDisplaySettings[app, default: .defaults(for: app)].quotaPage
+    }
+
+    func setProviderShownInQuotaPage(_ shown: Bool, for app: QuotaApp) {
+        var settings = providerDisplaySettings[app, default: .defaults(for: app)]
+        settings.quotaPage = shown
+        providerDisplaySettings[app] = settings
+    }
+
+    /// 该服务自己的低额度提醒开关；最终是否提醒还要看全局开关和 `isQuotaActive`。
+    func isQuotaAlertEnabled(for app: QuotaApp) -> Bool {
+        providerDisplaySettings[app, default: .defaults(for: app)].alerts
+    }
+
+    func setQuotaAlertEnabled(_ enabled: Bool, for app: QuotaApp) {
+        var settings = providerDisplaySettings[app, default: .defaults(for: app)]
+        settings.alerts = enabled
+        providerDisplaySettings[app] = settings
+    }
+
+    /// 主窗口额度页是否展示该服务：额度开着、服务提供额度周期、且额度页展示位开着。
+    func effectiveQuotaPageVisibility(for app: QuotaApp) -> Bool {
+        isProviderEnabled(app) && QuotaProviderDescriptor.supportsQuotaPage(app) && isProviderShownInQuotaPage(app)
+    }
+
     func effectiveMenuBarVisibility(for app: QuotaApp) -> Bool {
         isProviderEnabled(app) && isProviderShownInMenuBar(app)
     }
@@ -731,18 +793,24 @@ final class SettingsStore {
         isProviderEnabled(app) && isProviderShownInFloatingHUD(app)
     }
 
-    /// 只要菜单栏、弹出面板或已开启的桌面悬浮窗中至少有一个展示该 Agent，在线额度即处于活跃状态；
-    /// 三个生效展示位全部关闭时，停止后台额度刷新与低额度提醒，但保留用量统计与历史记录。
+    /// 只要菜单栏、弹出面板、已开启的桌面悬浮窗或主窗口额度页中至少有一个展示该 Agent，在线额度即处于活跃状态；
+    /// 生效展示位全部关闭时，停止后台额度刷新与低额度提醒，但保留用量统计与历史记录。
     func isQuotaActive(for app: QuotaApp) -> Bool {
         Self.isQuotaActive(
             providerDisplaySettings[app, default: .defaults(for: app)],
+            app: app,
             floatingEnabled: floatingEnabled
         )
     }
 
-    private static func isQuotaActive(_ display: ProviderDisplaySettings, floatingEnabled: Bool) -> Bool {
+    private static func isQuotaActive(
+        _ display: ProviderDisplaySettings,
+        app: QuotaApp,
+        floatingEnabled: Bool
+    ) -> Bool {
         guard display.enabled else { return false }
         return display.menuBar || display.popover || (floatingEnabled && display.floatingHUD)
+            || (QuotaProviderDescriptor.supportsQuotaPage(app) && display.quotaPage)
     }
 
     private static func loadProviderDisplaySettings(
@@ -849,7 +917,7 @@ final class SettingsStore {
                 }
             }
         }
-        // 有额度开关的服务不在这里补默认值，由 `mergeServiceSwitches` 按额度开关补齐。
+        // 有额度开关的服务不在这里补默认值，由 `reconcileServiceSwitches` 按额度开关补齐。
         let quotaBacked = Set(QuotaApp.allCases.compactMap(\.usageApp))
         for app in UsageApp.allCases where result[app] == nil && !quotaBacked.contains(app) {
             result[app] = true
@@ -964,6 +1032,7 @@ final class SettingsStore {
         static let providerDisplaySettings = "ccbar.settings.providerDisplaySettings.v1"
         static let serviceOrder = "ccbar.settings.serviceOrder.v1"
         static let usageServiceVisibility = "ccbar.settings.usageServiceVisibility.v1"
+        static let serviceSwitchesSplit = "ccbar.settings.serviceSwitchesSplit.v1"
         // 旧 key 仅用于首次迁移，后续不再写入。
         static let showCodex = "ccbar.settings.showCodex"
         static let showClaude = "ccbar.settings.showClaude"

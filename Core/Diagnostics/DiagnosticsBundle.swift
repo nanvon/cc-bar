@@ -205,6 +205,8 @@ enum DiagnosticsBundle {
                     + " menuBar=\(settings.isProviderShownInMenuBar(provider.app))"
                     + " popover=\(settings.isProviderShownInPopover(provider.app))"
                     + " hud=\(settings.isProviderShownInFloatingHUD(provider.app))"
+                    + " quotaPage=\(settings.isProviderShownInQuotaPage(provider.app))"
+                    + " alerts=\(settings.isQuotaAlertEnabled(for: provider.app))"
                     + " quotaActive=\(settings.isQuotaActive(for: provider.app))"
             )
         }

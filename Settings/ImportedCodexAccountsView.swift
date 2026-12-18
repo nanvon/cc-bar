@@ -148,9 +148,9 @@ struct ImportedCodexAccountsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, 8)
 
-            // 菜单栏 / 弹出面板 / 悬浮窗三列：导入账号只在弹出面板显示，留空保持对齐。
+            // 展示位与提醒列：导入账号只在弹出面板显示，留空保持对齐。
             Color.clear
-                .frame(width: ServiceRowMetrics.destinationsWidth, height: 1)
+                .frame(width: ServiceRowMetrics.destinationsWidth + ServiceRowMetrics.alert, height: 1)
 
             Menu {
                 Button(tr("Reset Credits…", "额度重置次数…")) {
@@ -184,6 +184,10 @@ struct ImportedCodexAccountsView: View {
             .tint(.green)
             .help(tr("Show this account's quota in the Popover", "在 Popover 显示这个账号的额度"))
             .frame(width: ServiceRowMetrics.toggle)
+
+            // 「用量」列：导入账号没有单独的用量开关。
+            Color.clear
+                .frame(width: ServiceRowMetrics.toggle, height: 1)
         }
         .padding(.leading, ServiceRowMetrics.leadingPadding)
         .padding(.trailing, ServiceRowMetrics.trailingPadding)

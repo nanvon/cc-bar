@@ -156,12 +156,14 @@ final class QuotaRefreshPlanTests: XCTestCase {
 
     private var appState: AppState!
     private var savedCodexDisplay: ProviderDisplaySettings?
+    private var savedCursorDisplay: ProviderDisplaySettings?
     private var savedFloatingEnabled: Bool!
 
     @MainActor
     override func setUp() {
         super.setUp()
         savedCodexDisplay = SettingsStore.shared.providerDisplaySettings[.codex]
+        savedCursorDisplay = SettingsStore.shared.providerDisplaySettings[.cursor]
         savedFloatingEnabled = SettingsStore.shared.floatingEnabled
         appState = AppState()
     }
@@ -172,6 +174,11 @@ final class QuotaRefreshPlanTests: XCTestCase {
             SettingsStore.shared.providerDisplaySettings[.codex] = savedCodexDisplay
         } else {
             SettingsStore.shared.providerDisplaySettings.removeValue(forKey: .codex)
+        }
+        if let savedCursorDisplay {
+            SettingsStore.shared.providerDisplaySettings[.cursor] = savedCursorDisplay
+        } else {
+            SettingsStore.shared.providerDisplaySettings.removeValue(forKey: .cursor)
         }
         SettingsStore.shared.floatingEnabled = savedFloatingEnabled
         appState = nil
@@ -189,7 +196,7 @@ final class QuotaRefreshPlanTests: XCTestCase {
         XCTAssertFalse(settings.isQuotaActive(for: .codex))
 
         settings.providerDisplaySettings[.codex] = ProviderDisplaySettings(
-            enabled: true, menuBar: false, popover: false, floatingHUD: true
+            enabled: true, menuBar: false, popover: false, floatingHUD: true, quotaPage: false
         )
         XCTAssertFalse(settings.isQuotaActive(for: .codex), "全局悬浮窗关闭时仅开 floatingHUD 不算活跃")
 
@@ -208,9 +215,19 @@ final class QuotaRefreshPlanTests: XCTestCase {
         XCTAssertTrue(settings.isQuotaActive(for: .codex))
 
         settings.providerDisplaySettings[.codex] = ProviderDisplaySettings(
-            enabled: true, menuBar: false, popover: false, floatingHUD: false
+            enabled: true, menuBar: false, popover: false, floatingHUD: false, quotaPage: false
         )
         XCTAssertFalse(settings.isQuotaActive(for: .codex))
+
+        settings.providerDisplaySettings[.codex] = ProviderDisplaySettings(
+            enabled: true, menuBar: false, popover: false, floatingHUD: false, quotaPage: true
+        )
+        XCTAssertTrue(settings.isQuotaActive(for: .codex), "只开额度页也需要在线额度")
+
+        settings.providerDisplaySettings[.cursor] = ProviderDisplaySettings(
+            enabled: true, menuBar: false, popover: false, floatingHUD: false, quotaPage: true
+        )
+        XCTAssertFalse(settings.isQuotaActive(for: .cursor), "Cursor 没有额度页，quotaPage 不计入")
     }
 
     @MainActor
@@ -219,7 +236,7 @@ final class QuotaRefreshPlanTests: XCTestCase {
         let imported = makeAccount(id: "acc-1:user-1")
         SettingsStore.shared.floatingEnabled = false
         SettingsStore.shared.providerDisplaySettings[.codex] = ProviderDisplaySettings(
-            enabled: true, menuBar: false, popover: false, floatingHUD: true
+            enabled: true, menuBar: false, popover: false, floatingHUD: true, quotaPage: false
         )
         XCTAssertFalse(appState.importedCodexAccountMirrorsPrimary(imported))
     }
