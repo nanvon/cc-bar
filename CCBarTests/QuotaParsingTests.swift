@@ -4117,6 +4117,132 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(summary.estimatedFullAllowanceTokens, 500)
     }
 
+    @MainActor
+    func testCycleUsageAggregatorComputesNormalizedModelSharesAndRespectsResetSegment() throws {
+        let start = Date(timeIntervalSince1970: 10_000)
+        let resetAt = Date(timeIntervalSince1970: 11_000)
+        var cycle = cycleRecord(
+            id: "codex-model-shares",
+            accountKey: "codex:primary",
+            app: .codex,
+            start: start,
+            end: Date(timeIntervalSince1970: 12_000),
+            usedPercent: 60
+        )
+        cycle.allowanceSegments[0].endAt = resetAt
+        cycle.allowanceSegments.append(QuotaCycleAllowanceSegment(
+            id: "codex-model-shares-current",
+            startAt: resetAt,
+            endAt: nil,
+            baselineUsedPercent: 0,
+            latestUsedPercent: 25,
+            maximumUsedPercent: 25,
+            firstSampleAt: resetAt,
+            lastSampleAt: resetAt.addingTimeInterval(60),
+            startReason: .extraReset
+        ))
+        cycle.latestUsedPercent = 25
+
+        func makeEntry(
+            app: UsageApp,
+            at timestamp: Date,
+            model: String,
+            input: Int,
+            cacheRead: Int = 0,
+            cost: Decimal?
+        ) -> UsageEntry {
+            UsageEntry(
+                app: app,
+                conversationKey: "\(app.rawValue):conv",
+                model: model,
+                speed: .standard,
+                day: UsageDay.startOfDay(for: timestamp),
+                timestamp: timestamp,
+                inputTokens: input,
+                outputTokens: 0,
+                cacheReadTokens: cacheRead,
+                cacheCreationTokens: 0,
+                costUSD: cost,
+                costBreakdown: nil
+            )
+        }
+
+        let aggregator = CycleUsageAggregator()
+        aggregator.ingest(
+            entries: [
+                // 重置前：gpt-5.3-codex $40
+                makeEntry(app: .codex, at: start.addingTimeInterval(100), model: "gpt-5.3-codex", input: 100, cost: 40),
+                // 当前额度段：Codex 本机 gpt-5.4 $6 + Pi 订阅 openai-codex/gpt-5.4 $2（应归并成 gpt-5.4 共 $8）
+                makeEntry(app: .codex, at: resetAt.addingTimeInterval(100), model: "gpt-5.4", input: 100, cacheRead: 900, cost: 6),
+                makeEntry(app: .pi, at: resetAt.addingTimeInterval(120), model: "openai-codex/gpt-5.4", input: 50, cacheRead: 450, cost: 2),
+                // 当前额度段：gpt-5.3-codex $2
+                makeEntry(app: .codex, at: resetAt.addingTimeInterval(200), model: "gpt-5.3-codex", input: 500, cost: 2),
+            ],
+            cycles: [cycle],
+            accountSegments: [QuotaCycleAccountSegment(
+                id: "codex",
+                accountKey: cycle.accountKey,
+                app: .codex,
+                startAt: start,
+                endAt: nil
+            )]
+        )
+
+        let summary = try XCTUnwrap(aggregator.summaries(
+            cycles: [cycle],
+            kind: .weekly,
+            app: .codex,
+            otherAgentSources: [.pi],
+            now: cycle.endAt.addingTimeInterval(1)
+        ).first)
+
+        // 当前额度段总费用 $10：gpt-5.4 占 80%，gpt-5.3-codex 占 20%
+        XCTAssertEqual(summary.currentAllowanceModelShareBasis, .cost)
+        XCTAssertEqual(summary.currentAllowanceModelShares.map(\.model), ["gpt-5.4", "gpt-5.3-codex"])
+        XCTAssertEqual(summary.currentAllowanceModelShares[0].share, 0.8, accuracy: 0.0001)
+        XCTAssertEqual(summary.currentAllowanceModelShares[1].share, 0.2, accuracy: 0.0001)
+
+        // 整周期总费用 $50：gpt-5.3-codex $42 (84%) 在前，gpt-5.4 $8 (16%) 在后
+        XCTAssertEqual(summary.modelShareBasis, .cost)
+        XCTAssertEqual(summary.modelShares.map(\.model), ["gpt-5.3-codex", "gpt-5.4"])
+        XCTAssertEqual(summary.modelShares[0].share, 0.84, accuracy: 0.0001)
+        XCTAssertEqual(summary.modelShares[1].share, 0.16, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testCycleModelSharesFallBackToTokensWhenUnpricedAndSummarizeGroupsRest() {
+        var a = UsageTotals.zero
+        a.inputTokens = 600
+        a.hasUnpricedUsage = true
+        var b = UsageTotals.zero
+        b.inputTokens = 250
+        b.hasUnpricedUsage = true
+        var c = UsageTotals.zero
+        c.inputTokens = 100
+        c.hasUnpricedUsage = true
+        var d = UsageTotals.zero
+        d.inputTokens = 50
+        d.hasUnpricedUsage = true
+
+        let shares = CycleUsageSummary.buildModelShares(from: [
+            "model-a": a,
+            "model-b": b,
+            "model-c": c,
+            "model-d": d,
+        ])
+        XCTAssertEqual(shares.map(\.model), ["model-a", "model-b", "model-c", "model-d"])
+        XCTAssertEqual(shares[0].share, 0.6, accuracy: 0.0001)
+        XCTAssertEqual(shares[1].share, 0.25, accuracy: 0.0001)
+
+        let cardDisplay = CycleModelShareDisplay.summarize(shares, maxVisible: 2)
+        XCTAssertEqual(cardDisplay.visible.map(\.model), ["model-a", "model-b"])
+        XCTAssertEqual(cardDisplay.otherShare ?? -1, 0.15, accuracy: 0.0001)
+
+        let noRest = CycleModelShareDisplay.summarize(Array(shares.prefix(2)), maxVisible: 2)
+        XCTAssertEqual(noRest.visible.map(\.model), ["model-a", "model-b"])
+        XCTAssertNil(noRest.otherShare)
+    }
+
     func testCycleSummaryDistinguishesEmptyInferredHistory() {
         let cycle = cycleRecord(
             id: "empty-history",

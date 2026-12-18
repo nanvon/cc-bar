@@ -137,25 +137,103 @@ nonisolated enum CycleForecastConfidence: Sendable, Equatable {
     case reliable
 }
 
+/// 周期内按归一化模型归并的占比口径：优先按费用，总费用为 0 时回退 Tokens。
+nonisolated enum CycleModelShareBasis: Sendable, Equatable {
+    case cost
+    case tokens
+}
+
+/// 单个归一化模型在周期或当前额度段内的用量与占比。
+nonisolated struct CycleModelShare: Sendable, Equatable, Identifiable {
+    var model: String
+    var totals: UsageTotals
+    /// 占比，0...1。
+    var share: Double
+
+    var id: String { model }
+}
+
 nonisolated struct CycleUsageSummary: Sendable, Equatable, Identifiable {
     var cycle: QuotaCycleRecord
     var totals: UsageTotals
     var currentAllowanceTotals: UsageTotals
     var quality: CycleUsageQuality
+    /// 整个周期内按归一化模型归并的用量与占比（按占比降序）。
+    var modelShares: [CycleModelShare]
+    /// 当前额度段内按归一化模型归并的用量与占比（按占比降序，与 `currentAllowanceTotals` 对应）。
+    var currentAllowanceModelShares: [CycleModelShare]
 
     init(
         cycle: QuotaCycleRecord,
         totals: UsageTotals,
         currentAllowanceTotals: UsageTotals = .zero,
-        quality: CycleUsageQuality
+        quality: CycleUsageQuality,
+        modelShares: [CycleModelShare] = [],
+        currentAllowanceModelShares: [CycleModelShare] = []
     ) {
         self.cycle = cycle
         self.totals = totals
         self.currentAllowanceTotals = currentAllowanceTotals
         self.quality = quality
+        self.modelShares = modelShares
+        self.currentAllowanceModelShares = currentAllowanceModelShares
     }
 
     var id: String { cycle.id }
+
+    /// 当前额度段模型占比的计算口径：有费用依据时按费用，否则按 Tokens。
+    var currentAllowanceModelShareBasis: CycleModelShareBasis {
+        currentAllowanceTotals.costUSD > 0 ? .cost : .tokens
+    }
+
+    /// 整周期模型占比的计算口径：有费用依据时按费用，否则按 Tokens。
+    var modelShareBasis: CycleModelShareBasis {
+        totals.costUSD > 0 ? .cost : .tokens
+    }
+
+    /// 按归一化模型表生成占比列表：优先按费用占比，总费用为 0 时回退 Tokens。
+    nonisolated static func buildModelShares(from byModel: [String: UsageTotals]) -> [CycleModelShare] {
+        let nonEmpty = byModel.filter { $0.value.totalTokens > 0 || $0.value.costUSD > 0 }
+        guard !nonEmpty.isEmpty else { return [] }
+        let totalCost = nonEmpty.values.reduce(Decimal(0)) { $0 + $1.costUSD }
+        if totalCost > 0 {
+            return nonEmpty
+                .map { model, totals in
+                    let ratio = NSDecimalNumber(decimal: totals.costUSD / totalCost).doubleValue
+                    return CycleModelShare(
+                        model: model,
+                        totals: totals,
+                        share: min(1, max(0, ratio.isFinite ? ratio : 0))
+                    )
+                }
+                .sorted { lhs, rhs in
+                    if lhs.totals.costUSD != rhs.totals.costUSD {
+                        return lhs.totals.costUSD > rhs.totals.costUSD
+                    }
+                    if lhs.totals.totalTokens != rhs.totals.totalTokens {
+                        return lhs.totals.totalTokens > rhs.totals.totalTokens
+                    }
+                    return lhs.model < rhs.model
+                }
+        }
+        let totalTokens = nonEmpty.values.reduce(0) { $0 + $1.totalTokens }
+        guard totalTokens > 0 else { return [] }
+        return nonEmpty
+            .map { model, totals in
+                let ratio = Double(totals.totalTokens) / Double(totalTokens)
+                return CycleModelShare(
+                    model: model,
+                    totals: totals,
+                    share: min(1, max(0, ratio.isFinite ? ratio : 0))
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.totals.totalTokens != rhs.totals.totalTokens {
+                    return lhs.totals.totalTokens > rhs.totals.totalTokens
+                }
+                return lhs.model < rhs.model
+            }
+    }
 
     var hasLocalUsage: Bool {
         totals.requestCount > 0
@@ -510,6 +588,8 @@ final class CycleUsageAggregator {
             .map { cycle in
                 var totals = UsageTotals.zero
                 var currentAllowanceTotals = UsageTotals.zero
+                var cycleByModel: [String: UsageTotals] = [:]
+                var currentAllowanceByModel: [String: UsageTotals] = [:]
                 var quality: CycleUsageQuality = cycle.boundaryQuality == .observed ? .exact : .estimated
                 let allowedExternal = otherAgentSourcesByApp[cycle.app] ?? []
                 let excludesBridged = cycle.app == .antigravity
@@ -524,9 +604,13 @@ final class CycleUsageAggregator {
                         )
                         && !(excludesBridged && bucket.app != .antigravity
                             && Self.isBridgedAntigravityModel(bucket.model)) {
-                    totals.add(bucket.usageTotals)
+                    let bucketTotals = bucket.usageTotals
+                    let normalizedModel = ModelIdentity.parse(bucket.model).model
+                    totals.add(bucketTotals)
+                    cycleByModel[normalizedModel, default: .zero].add(bucketTotals)
                     if bucket.allowanceSegmentID == cycle.latestAllowanceSegment?.id {
-                        currentAllowanceTotals.add(bucket.usageTotals)
+                        currentAllowanceTotals.add(bucketTotals)
+                        currentAllowanceByModel[normalizedModel, default: .zero].add(bucketTotals)
                     }
                     quality = .worst(quality, bucket.quality)
                 }
@@ -549,7 +633,9 @@ final class CycleUsageAggregator {
                     cycle: cycle,
                     totals: totals,
                     currentAllowanceTotals: currentAllowanceTotals,
-                    quality: quality
+                    quality: quality,
+                    modelShares: CycleUsageSummary.buildModelShares(from: cycleByModel),
+                    currentAllowanceModelShares: CycleUsageSummary.buildModelShares(from: currentAllowanceByModel)
                 )
             }
             .sorted { $0.cycle.endAt > $1.cycle.endAt }
