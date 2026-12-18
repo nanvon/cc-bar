@@ -356,8 +356,9 @@ enum ServiceRowMetrics {
     /// 按服务的低额度提醒铃铛列。
     static let alert: CGFloat = 32
     static let info: CGFloat = 28
-    /// 「额度」「用量」两个开关列各自的宽度。
-    static let toggle: CGFloat = 38
+    /// 「额度」「用量」两个开关列各自的宽度。macOS 26 起小号 Switch 实宽约 45pt，
+    /// 两列相邻时必须容纳整个开关，否则会叠在一起。
+    static let toggle: CGFloat = 52
 }
 
 // MARK: - Bilingual display names for existing enums
