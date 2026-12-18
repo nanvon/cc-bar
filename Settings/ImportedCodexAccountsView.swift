@@ -184,10 +184,6 @@ struct ImportedCodexAccountsView: View {
             .tint(.green)
             .help(tr("Show this account's quota in the Popover", "在 Popover 显示这个账号的额度"))
             .frame(width: ServiceRowMetrics.toggle)
-
-            // 「用量」列：导入账号没有单独的用量开关。
-            Color.clear
-                .frame(width: ServiceRowMetrics.toggle, height: 1)
         }
         .padding(.leading, ServiceRowMetrics.leadingPadding)
         .padding(.trailing, ServiceRowMetrics.trailingPadding)

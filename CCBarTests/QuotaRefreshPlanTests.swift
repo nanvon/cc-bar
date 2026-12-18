@@ -164,6 +164,8 @@ final class QuotaRefreshPlanTests: XCTestCase {
         super.setUp()
         savedCodexDisplay = SettingsStore.shared.providerDisplaySettings[.codex]
         savedCursorDisplay = SettingsStore.shared.providerDisplaySettings[.cursor]
+        // 测试读共享设置；先恢复默认展示位，避免本机关掉了 Codex 展示位时镜像用例失败。
+        SettingsStore.shared.providerDisplaySettings[.codex] = .defaults(for: .codex)
         savedFloatingEnabled = SettingsStore.shared.floatingEnabled
         appState = AppState()
     }

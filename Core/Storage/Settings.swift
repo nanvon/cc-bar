@@ -237,7 +237,7 @@ final class SettingsStore {
 
     private let defaults: UserDefaults
 
-    // 主 Provider 的额度开关、菜单栏 / 弹出面板 / 悬浮窗 / 额度页展示位与按服务提醒。
+    // 主 Provider 的总开关、菜单栏 / 弹出面板 / 悬浮窗 / 额度页展示位与按服务提醒。
     // 统一按 QuotaApp 索引，新增 Provider 时不再扩平行字段。
     var providerDisplaySettings: [QuotaApp: ProviderDisplaySettings] {
         didSet {
@@ -675,22 +675,26 @@ final class SettingsStore {
         providerDisplaySettings[app, default: .defaults(for: app)].enabled
     }
 
-    /// 同时打开或关闭一个服务的额度和用量。设置页的「额度」「用量」是两个独立开关，
-    /// 这里只给引导页和首次启动收敛默认值这类「整体开 / 关一个服务」的入口使用。
+    /// 引导页和首次启动收敛默认值用的「整体开 / 关一个服务」。打开时顺带打开「统计页」展示位，
+    /// 与改版前一个开关同时开启额度和用量的行为一致；关闭只关总开关，保留统计页偏好，
+    /// 用户之后在设置页打开总开关即可恢复。
     func setServiceEnabled(_ enabled: Bool, for app: QuotaApp) {
         setProviderEnabled(enabled, for: app)
-        if let usageApp = app.usageApp {
-            setUsageServiceVisible(enabled, for: usageApp)
+        if enabled, let usageApp = app.usageApp {
+            setUsageShownInStats(true, for: usageApp)
         }
     }
 
-    /// 额度开关与用量开关的启动整理。
+    /// 服务开关与展示位的启动整理。设置页每个服务一个总开关（额度服务存 `enabled`，
+    /// 只有用量的服务存 `usageServiceVisibility`），额度服务的用量是展示位里的「统计页」，受总开关约束。
     ///
-    /// - 新接入用量的服务还没有用量开关记录时跟随额度开关（Cursor 默认关），不把已关闭的服务重新打开。
-    /// - 曾有一段版本把两者合并成一个开关，每次启动按「任一项开着就算开启」对齐。拆回两个开关后，
-    ///   这次对齐只在第一次启动时再做一次（`Keys.serviceSwitchesSplit`），之后两者各自保存，不再互相改写。
+    /// - 统计页偏好缺记录时默认开（Cursor 默认关）；它受总开关约束，不会把已关闭的服务重新打开。
+    /// - 更早的版本额度开关和统计开关可分开设置，后来合并成一个开关并在每次启动按「任一项开着就算开启」对齐；
+    ///   从那一版升级的第一次启动（`Keys.serviceSwitchesSplit` 未置位）再对齐一次，保证总开关和统计页与原来一致。
     /// - 同一次升级新增了「额度页」展示位（默认开，且计入 `isQuotaActive`）。升级前把菜单栏、弹出面板、
     ///   悬浮窗都关掉的服务处于「暂停在线额度」状态，这里把它的额度页也关掉，避免升级后额度刷新被悄悄恢复。
+    /// - 开发期间曾短暂把额度和用量做成两个开关（未发布）。那时只开用量、关掉额度的服务，
+    ///   在 `Keys.serviceSwitchesUnified` 未置位时改为总开关开、额度展示位全关，保持只统计用量。
     private static func reconcileServiceSwitches(
         providers: inout [QuotaApp: ProviderDisplaySettings],
         usage: inout [UsageApp: Bool],
@@ -698,6 +702,7 @@ final class SettingsStore {
         defaults: UserDefaults
     ) {
         let alreadySplit = defaults.bool(forKey: Keys.serviceSwitchesSplit)
+        let alreadyUnified = defaults.bool(forKey: Keys.serviceSwitchesUnified)
         for app in QuotaApp.allCases {
             var settings = providers[app, default: .defaults(for: app)]
             if !alreadySplit, !settings.menuBar, !settings.popover, !(floatingEnabled && settings.floatingHUD) {
@@ -709,14 +714,21 @@ final class SettingsStore {
                         let merged = settings.enabled || visible
                         settings.enabled = merged
                         usage[usageApp] = merged
+                    } else if !alreadyUnified, visible, !settings.enabled {
+                        settings.enabled = true
+                        settings.menuBar = false
+                        settings.popover = false
+                        settings.floatingHUD = false
+                        settings.quotaPage = false
                     }
                 } else {
-                    usage[usageApp] = usageApp == .cursor ? false : settings.enabled
+                    usage[usageApp] = usageApp != .cursor
                 }
             }
             providers[app] = settings
         }
         defaults.set(true, forKey: Keys.serviceSwitchesSplit)
+        defaults.set(true, forKey: Keys.serviceSwitchesUnified)
     }
 
     func setProviderEnabled(_ enabled: Bool, for app: QuotaApp) {
@@ -776,7 +788,7 @@ final class SettingsStore {
         providerDisplaySettings[app] = settings
     }
 
-    /// 主窗口额度页是否展示该服务：额度开着、服务提供额度周期、且额度页展示位开着。
+    /// 主窗口额度页是否展示该服务：总开关开着、服务提供额度周期、且额度页展示位开着。
     func effectiveQuotaPageVisibility(for app: QuotaApp) -> Bool {
         isProviderEnabled(app) && QuotaProviderDescriptor.supportsQuotaPage(app) && isProviderShownInQuotaPage(app)
     }
@@ -858,10 +870,22 @@ final class SettingsStore {
 
     // MARK: - Usage service visibility (Stats by-service)
 
-    /// 该服务是否计入统计页(全站过滤:KPI / Token 拆分 / 按服务 / 按模型 / 每日用量 / 对话页)。
-    /// 这里只反映用户偏好；设置页开关读它，保证卸载 / 退出 Cursor 后偏好不被静默改写。
-    func isUsageServiceVisible(_ app: UsageApp) -> Bool {
+    /// 「统计页」展示位的偏好原值（只有用量的服务就是它的总开关）。设置页按钮读它。
+    func isUsageShownInStats(_ app: UsageApp) -> Bool {
         usageServiceVisibility[app, default: app == .cursor ? false : true]
+    }
+
+    func setUsageShownInStats(_ shown: Bool, for app: UsageApp) {
+        usageServiceVisibility[app] = shown
+    }
+
+    /// 该服务的用量是否采集并计入统计页(全站过滤:KPI / Token 拆分 / 按服务 / 按模型 / 每日用量 / 对话页)、
+    /// 弹出面板费用和额度用满预估：「统计页」展示位开着，且有额度服务的还要总开关开着。
+    /// 只由用户偏好决定，不叠加运行时账号状态，保证卸载 / 退出 Cursor 后偏好不被静默改写。
+    func isUsageServiceVisible(_ app: UsageApp) -> Bool {
+        guard isUsageShownInStats(app) else { return false }
+        guard let quotaApp = QuotaApp.allCases.first(where: { $0.usageApp == app }) else { return true }
+        return isProviderEnabled(quotaApp)
     }
 
     var enabledLocalUsageApps: Set<UsageApp> {
@@ -894,10 +918,6 @@ final class SettingsStore {
         return app == .cursor ? cursorAccountDetected : true
     }
 
-    func setUsageServiceVisible(_ visible: Bool, for app: UsageApp) {
-        usageServiceVisibility[app] = visible
-    }
-
     /// 按全部服务的顺序返回可见统计服务；没有用量的额度服务（Command Code）跳过。
     /// Cursor 默认关闭；用户在设置页开启 Cursor 后，才会读取其远端用量缓存并进入统计页。
     var visibleUsageApps: [UsageApp] {
@@ -917,7 +937,7 @@ final class SettingsStore {
                 }
             }
         }
-        // 有额度开关的服务不在这里补默认值，由 `reconcileServiceSwitches` 按额度开关补齐。
+        // 有额度服务的用量不在这里补默认值，由 `reconcileServiceSwitches` 补齐。
         let quotaBacked = Set(QuotaApp.allCases.compactMap(\.usageApp))
         for app in UsageApp.allCases where result[app] == nil && !quotaBacked.contains(app) {
             result[app] = true
@@ -1033,6 +1053,7 @@ final class SettingsStore {
         static let serviceOrder = "ccbar.settings.serviceOrder.v1"
         static let usageServiceVisibility = "ccbar.settings.usageServiceVisibility.v1"
         static let serviceSwitchesSplit = "ccbar.settings.serviceSwitchesSplit.v1"
+        static let serviceSwitchesUnified = "ccbar.settings.serviceSwitchesUnified.v1"
         // 旧 key 仅用于首次迁移，后续不再写入。
         static let showCodex = "ccbar.settings.showCodex"
         static let showClaude = "ccbar.settings.showClaude"

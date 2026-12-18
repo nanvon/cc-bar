@@ -145,7 +145,7 @@ enum SettingsSearchCatalog {
             englishTitle: "Agents & Accounts",
             chineseTitle: "Agent 开关与排序",
             englishSummary: "Codex, Claude Code, Antigravity, Cursor, Command Code, OpenCode Go, Pi, OpenCode, DSH",
-            chineseSummary: "管理 Codex、Claude、Antigravity、Cursor、Pi 等 Agent 的额度、用量、展示位置、提醒与排序",
+            chineseSummary: "管理 Codex、Claude、Antigravity、Cursor、Pi 等 Agent 的开关、展示位置（含额度页、统计页）、提醒与排序",
             keywords: ["agent", "agents", "codex", "claude", "antigravity", "cursor", "command code", "opencode", "pi", "dsh", "account", "账号", "排序", "凭据", "auth", "quota", "usage", "alerts", "额度", "额度页", "用量", "扫描", "提醒"]
         ),
         SettingsSearchItem(
@@ -346,18 +346,17 @@ enum ServiceRowMetrics {
     static let tileGap: CGFloat = 12
     /// 名称文字起点：内边距 + 手柄列 + 手柄间距 + tile + tile 间距。分隔线从这里开始。
     static let textLeading: CGFloat = leadingPadding + handleWidth + handleGap + tileSize + tileGap
-    /// 菜单栏 / 弹出面板 / 悬浮窗 / 额度页单按钮固定宽度与间距，展示位容器总宽精确等于 `destinationsWidth`。
+    /// 菜单栏 / 弹出面板 / 悬浮窗 / 额度页 / 统计页单按钮固定宽度与间距，展示位容器总宽精确等于 `destinationsWidth`。
     static let destinationItemWidth: CGFloat = 58
     static let destinationItemGap: CGFloat = 6
-    static let destinationCount: Int = 4
+    static let destinationCount: Int = 5
     static let destinationsWidth: CGFloat =
         destinationItemWidth * CGFloat(destinationCount)
         + destinationItemGap * CGFloat(destinationCount - 1)
     /// 按服务的低额度提醒铃铛列。
     static let alert: CGFloat = 32
     static let info: CGFloat = 28
-    /// 「额度」「用量」两个开关列各自的宽度。macOS 26 起小号 Switch 实宽约 45pt，
-    /// 两列相邻时必须容纳整个开关，否则会叠在一起。
+    /// 启用开关列。macOS 26 起小号 Switch 实宽约 45pt，列宽要能容纳整个开关。
     static let toggle: CGFloat = 52
 }
 

@@ -173,10 +173,7 @@ struct SettingsRootView: View {
     private func sidebarIndicator(for category: SettingsCategory, settings: SettingsStore, active: Bool) -> some View {
         switch category {
         case .services:
-            // 额度或用量任一项开着即算一个启用的服务。
-            let enabledQuotaCount = QuotaApp.allCases.filter { app in
-                settings.isProviderEnabled(app) || (app.usageApp.map { settings.isUsageServiceVisible($0) } ?? false)
-            }.count
+            let enabledQuotaCount = QuotaApp.allCases.filter { settings.isProviderEnabled($0) }.count
             let enabledUsageCount = ServiceOrderItem.usageOnlyApps.filter { settings.isUsageServiceVisible($0) }.count
             let total = enabledQuotaCount + enabledUsageCount
             if total > 0 {

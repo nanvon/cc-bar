@@ -494,6 +494,10 @@ struct StatsView: View {
         .onChange(of: SettingsStore.shared.usageServiceVisibility) { _, _ in
             reconcileServiceFilter()
         }
+        // 额度服务的总开关也决定用量是否可见。
+        .onChange(of: SettingsStore.shared.providerDisplaySettings) { _, _ in
+            reconcileServiceFilter()
+        }
         .onChange(of: SettingsStore.shared.serviceOrder) { _, _ in
             reconcileServiceFilter()
         }
@@ -646,7 +650,7 @@ struct StatsView: View {
         return ordered.contains(app) ? [app] : []
     }
 
-    /// 周期卡和历史周期由本机用量算出；用量开关关闭的服务不再扫描，这两块不显示它，只保留额度变化。
+    /// 周期卡和历史周期由本机用量算出；「统计页」关闭的服务不再扫描，这两块不显示它，只保留额度变化。
     private var quotaCycleApps: [UsageApp] {
         quotaApps.filter { SettingsStore.shared.isUsageServiceVisible($0) }
     }
@@ -670,6 +674,7 @@ struct StatsView: View {
                 let cycleApps = quotaCycleApps
                 if !cycleApps.isEmpty {
                     QuotaCycleCardsSection(apps: cycleApps, isWide: isWide)
+                        .zIndex(1)
                     QuotaCycleHistorySection(apps: cycleApps, isWide: isWide)
                 }
                 quotaTimelineSection(isWide: isWide)
@@ -689,13 +694,13 @@ struct StatsView: View {
         }
         let message: String = if reason.name != nil {
             tr(
-                "Turn on its Quota and Quota page display in Settings → Agents & Accounts.",
-                "在「设置 → 服务与账号」中打开它的「额度」和「额度页」后显示。"
+                "Turn it on and select Quota page in Settings → Agents & Accounts.",
+                "在「设置 → 服务与账号」中开启它并点亮「额度页」后显示。"
             )
         } else if reason.hidden {
             tr(
-                "Turn on Quota and Quota page display for Codex, Claude Code or Antigravity in Settings → Agents & Accounts.",
-                "在「设置 → 服务与账号」中为 Codex、Claude Code 或 Antigravity 打开「额度」和「额度页」后显示。"
+                "Turn on Codex, Claude Code or Antigravity and select Quota page in Settings → Agents & Accounts.",
+                "在「设置 → 服务与账号」中开启 Codex、Claude Code 或 Antigravity 并点亮「额度页」后显示。"
             )
         } else {
             tr(
