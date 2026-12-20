@@ -137,6 +137,7 @@ final class QuotaRefreshPlanTests: XCTestCase {
         XCTAssertFalse(decoded.menuBar)
         XCTAssertTrue(decoded.popover)
         XCTAssertTrue(decoded.floatingHUD)
+        XCTAssertFalse(decoded.localOnly)
     }
 
     func testCursorUsageRefreshRemainsIndependentFromQuota() {
@@ -158,12 +159,15 @@ final class QuotaRefreshPlanTests: XCTestCase {
     private var savedCodexDisplay: ProviderDisplaySettings?
     private var savedCursorDisplay: ProviderDisplaySettings?
     private var savedFloatingEnabled: Bool!
+    private var savedGlobalLocalOnly: Bool!
 
     @MainActor
     override func setUp() {
         super.setUp()
         savedCodexDisplay = SettingsStore.shared.providerDisplaySettings[.codex]
         savedCursorDisplay = SettingsStore.shared.providerDisplaySettings[.cursor]
+        savedGlobalLocalOnly = SettingsStore.shared.localOnlyMode
+        SettingsStore.shared.localOnlyMode = false
         // 测试读共享设置；先恢复默认展示位，避免本机关掉了 Codex 展示位时镜像用例失败。
         SettingsStore.shared.providerDisplaySettings[.codex] = .defaults(for: .codex)
         savedFloatingEnabled = SettingsStore.shared.floatingEnabled
@@ -183,6 +187,7 @@ final class QuotaRefreshPlanTests: XCTestCase {
             SettingsStore.shared.providerDisplaySettings.removeValue(forKey: .cursor)
         }
         SettingsStore.shared.floatingEnabled = savedFloatingEnabled
+        SettingsStore.shared.localOnlyMode = savedGlobalLocalOnly
         appState = nil
         super.tearDown()
     }
@@ -230,6 +235,105 @@ final class QuotaRefreshPlanTests: XCTestCase {
             enabled: true, menuBar: false, popover: false, floatingHUD: false, quotaPage: true
         )
         XCTAssertFalse(settings.isQuotaActive(for: .cursor), "Cursor 没有额度页，quotaPage 不计入")
+    }
+
+    @MainActor
+    func testLocalOnlyStopsQuotaAndImportedRefresh() {
+        let settings = SettingsStore.shared
+        let savedGlobalLocalOnly = settings.localOnlyMode
+        let savedCodexDisplay = settings.providerDisplaySettings[.codex]
+        let savedCursorDisplay = settings.providerDisplaySettings[.cursor]
+        defer {
+            settings.localOnlyMode = savedGlobalLocalOnly
+            settings.providerDisplaySettings[.codex] = savedCodexDisplay
+            settings.providerDisplaySettings[.cursor] = savedCursorDisplay
+        }
+
+        settings.localOnlyMode = false
+        settings.providerDisplaySettings[.codex] = .defaults(for: .codex)
+        XCTAssertTrue(settings.isQuotaActive(for: .codex))
+        XCTAssertTrue(settings.supportsLocalOnlyMode(.codex))
+        XCTAssertFalse(settings.supportsLocalOnlyMode(.cursor))
+
+        settings.setProviderLocalOnly(true, for: .codex)
+        XCTAssertTrue(settings.isEffectiveLocalOnly(for: .codex))
+        XCTAssertFalse(settings.isQuotaActive(for: .codex))
+
+        let plan = QuotaRefreshPlan.make(
+            showCodex: settings.isQuotaActive(for: .codex),
+            showClaude: false,
+            showCursor: false,
+            showCursorUsage: false,
+            hasVisibleImported: !settings.isEffectiveLocalOnly(for: .codex)
+        )
+        XCTAssertFalse(plan.refreshCodex)
+        XCTAssertFalse(plan.refreshImported)
+
+        settings.setProviderLocalOnly(false, for: .codex)
+        settings.providerDisplaySettings[.cursor] = ProviderDisplaySettings(
+            enabled: true, menuBar: true, popover: true, floatingHUD: false
+        )
+        settings.localOnlyMode = true
+        XCTAssertTrue(settings.isEffectiveLocalOnly(for: .cursor))
+        XCTAssertFalse(settings.supportsLocalOnlyMode(.cursor))
+        XCTAssertFalse(settings.isQuotaActive(for: .codex))
+        XCTAssertFalse(settings.isQuotaActive(for: .cursor))
+    }
+
+    @MainActor
+    func testFloatingHUDHiddenWhenLocalOnlyLeavesNothingToShow() {
+        let settings = SettingsStore.shared
+        let savedGlobalLocalOnly = settings.localOnlyMode
+        let savedFloatingEnabled = settings.floatingEnabled
+        let savedDisplays = settings.providerDisplaySettings
+        defer {
+            settings.localOnlyMode = savedGlobalLocalOnly
+            settings.floatingEnabled = savedFloatingEnabled
+            settings.providerDisplaySettings = savedDisplays
+        }
+
+        settings.localOnlyMode = false
+        settings.floatingEnabled = true
+        for app in QuotaApp.allCases {
+            var display = ProviderDisplaySettings.defaults(for: app)
+            display.enabled = true
+            display.floatingHUD = true
+            display.localOnly = false
+            settings.providerDisplaySettings[app] = display
+        }
+        XCTAssertTrue(settings.hasVisibleFloatingProvider)
+        XCTAssertTrue(settings.shouldShowFloatingHUD)
+
+        settings.localOnlyMode = true
+        XCTAssertFalse(settings.hasVisibleFloatingProvider)
+        XCTAssertFalse(settings.shouldShowFloatingHUD, "全局纯本地开启后悬浮窗应隐藏")
+
+        settings.localOnlyMode = false
+        settings.setProviderLocalOnly(true, for: .codex)
+        settings.setProviderLocalOnly(true, for: .claude)
+        settings.setProviderLocalOnly(true, for: .antigravity)
+        for app in [QuotaApp.cursor, .commandCode, .opencodeGo] {
+            var display = settings.providerDisplaySettings[app, default: .defaults(for: app)]
+            display.enabled = false
+            settings.providerDisplaySettings[app] = display
+        }
+        XCTAssertFalse(settings.hasVisibleFloatingProvider)
+        XCTAssertFalse(settings.shouldShowFloatingHUD, "所有可本地扫描的服务切纯本地后悬浮窗应隐藏")
+        XCTAssertTrue(settings.isProviderShownInFloatingHUD(.codex), "隐藏悬浮窗不改写各 Agent 的悬浮窗偏好")
+
+        settings.setProviderLocalOnly(false, for: .codex)
+        settings.setProviderLocalOnly(false, for: .claude)
+        settings.setProviderLocalOnly(false, for: .antigravity)
+        XCTAssertTrue(settings.shouldShowFloatingHUD, "关闭纯本地后原悬浮窗偏好恢复")
+        XCTAssertTrue(settings.isProviderShownInFloatingHUD(.codex))
+
+        for app in QuotaApp.allCases {
+            var display = settings.providerDisplaySettings[app, default: .defaults(for: app)]
+            display.enabled = false
+            settings.providerDisplaySettings[app] = display
+        }
+        XCTAssertFalse(settings.hasVisibleFloatingProvider)
+        XCTAssertTrue(settings.shouldShowFloatingHUD, "非纯本地且没有可见 Agent 时保留空态")
     }
 
     @MainActor

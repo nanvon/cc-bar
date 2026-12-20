@@ -194,10 +194,11 @@ struct PopoverRootView: View {
         let hasAnyEnabledProvider = settings.orderedProviders.contains {
             settings.isProviderEnabled($0.app)
         }
-        let hasImported = appState.importedCodexAccounts.contains(where: \.visibleInPopover)
+        let codexLocalOnly = settings.isEffectiveLocalOnly(for: .codex)
+        let hasImported = !codexLocalOnly && appState.importedCodexAccounts.contains(where: \.visibleInPopover)
         let includesCodex = providers.contains(where: { $0.app == .codex })
         // 主 Codex 卡片会展示时,「其他账号」区去掉与主账号同身份的镜像项后是否还有内容。
-        let hasOtherCodexAfterDedup = appState.importedCodexAccounts.contains {
+        let hasOtherCodexAfterDedup = !codexLocalOnly && appState.importedCodexAccounts.contains {
             $0.visibleInPopover && !appState.importedCodexAccountMirrorsPrimary($0)
         }
 

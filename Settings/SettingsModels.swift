@@ -139,6 +139,16 @@ enum SettingsSearchCatalog {
     static let items: [SettingsSearchItem] = [
         // Services
         SettingsSearchItem(
+            id: "services.local-only",
+            category: .services,
+            sectionID: "services-local-only",
+            englishTitle: "Local-Only Mode",
+            chineseTitle: "纯本地模式",
+            englishSummary: "Scan local conversation logs only without reading credentials or sending online requests",
+            chineseSummary: "仅扫描本机对话记录，不读取登录凭据或发出任何在线服务请求",
+            keywords: ["local", "offline", "no network", "local only", "credentials", "keychain", "纯本地", "本地", "离线", "不联网", "不查额度", "凭据", "钥匙串", "claude", "codex"]
+        ),
+        SettingsSearchItem(
             id: "services.manage",
             category: .services,
             sectionID: "services-detected",
@@ -358,6 +368,8 @@ enum ServiceRowMetrics {
     static let info: CGFloat = 28
     /// 启用开关列。macOS 26 起小号 Switch 实宽约 45pt，列宽要能容纳整个开关。
     static let toggle: CGFloat = 52
+    /// 单服务联网 / 仅本机模式列，容纳常驻两段式分段按钮。
+    static let mode: CGFloat = 120
 }
 
 // MARK: - Bilingual display names for existing enums

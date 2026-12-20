@@ -104,6 +104,9 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
     var quotaPage: Bool
     /// 该服务的低额度提醒；全局「开启额度提醒」打开时才生效。
     var alerts: Bool
+    /// 单服务纯本地模式：开启后仅扫描本机对话记录，不读取登录凭据或发出在线请求；
+    /// 保留原有展示位与提醒偏好，关闭后原样恢复。
+    var localOnly: Bool
 
     init(
         enabled: Bool,
@@ -111,7 +114,8 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
         popover: Bool = true,
         floatingHUD: Bool,
         quotaPage: Bool = true,
-        alerts: Bool = true
+        alerts: Bool = true,
+        localOnly: Bool = false
     ) {
         self.enabled = enabled
         self.menuBar = menuBar
@@ -119,6 +123,7 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
         self.floatingHUD = floatingHUD
         self.quotaPage = quotaPage
         self.alerts = alerts
+        self.localOnly = localOnly
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -128,6 +133,7 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
         case floatingHUD
         case quotaPage
         case alerts
+        case localOnly
     }
 
     init(from decoder: Decoder) throws {
@@ -138,6 +144,7 @@ struct ProviderDisplaySettings: Sendable, Codable, Equatable {
         floatingHUD = try container.decode(Bool.self, forKey: .floatingHUD)
         quotaPage = try container.decodeIfPresent(Bool.self, forKey: .quotaPage) ?? true
         alerts = try container.decodeIfPresent(Bool.self, forKey: .alerts) ?? true
+        localOnly = try container.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false
     }
 
     static let enabledByDefault = ProviderDisplaySettings(
@@ -245,8 +252,8 @@ final class SettingsStore {
             if QuotaApp.allCases.contains(where: {
                 let old = oldValue[$0, default: .defaults(for: $0)]
                 let new = providerDisplaySettings[$0, default: .defaults(for: $0)]
-                return Self.isQuotaActive(old, app: $0, floatingEnabled: floatingEnabled)
-                    != Self.isQuotaActive(new, app: $0, floatingEnabled: floatingEnabled)
+                return Self.isQuotaActive(old, app: $0, floatingEnabled: floatingEnabled, localOnlyMode: localOnlyMode)
+                    != Self.isQuotaActive(new, app: $0, floatingEnabled: floatingEnabled, localOnlyMode: localOnlyMode)
                     || old.alerts != new.alerts
             }) {
                 quotaAlertRuntimeVersion &+= 1
@@ -312,6 +319,17 @@ final class SettingsStore {
     // 菜单栏
     var menuBarWindow: MenuBarWindowChoice { didSet { defaults.set(menuBarWindow.rawValue, forKey: Keys.menuBarWindow) } }
 
+    /// 全局纯本地模式总闸门：开启后仅扫描本机对话记录，不读取登录凭据或钥匙串，
+    /// 不发出在线额度、token 续期、Cursor 用量或官方服务状态请求；保留原有展示位偏好。
+    var localOnlyMode: Bool {
+        didSet {
+            defaults.set(localOnlyMode, forKey: Keys.localOnlyMode)
+            if oldValue != localOnlyMode {
+                quotaAlertRuntimeVersion &+= 1
+            }
+        }
+    }
+
     // 悬浮窗
     var floatingEnabled: Bool {
         didSet {
@@ -319,8 +337,8 @@ final class SettingsStore {
             if oldValue != floatingEnabled,
                QuotaApp.allCases.contains(where: {
                    let display = providerDisplaySettings[$0, default: .defaults(for: $0)]
-                   return Self.isQuotaActive(display, app: $0, floatingEnabled: oldValue)
-                       != Self.isQuotaActive(display, app: $0, floatingEnabled: floatingEnabled)
+                   return Self.isQuotaActive(display, app: $0, floatingEnabled: oldValue, localOnlyMode: localOnlyMode)
+                       != Self.isQuotaActive(display, app: $0, floatingEnabled: floatingEnabled, localOnlyMode: localOnlyMode)
                })
             {
                 quotaAlertRuntimeVersion &+= 1
@@ -518,6 +536,8 @@ final class SettingsStore {
         } else {
             menuBarWindow = MenuBarWindowChoice(rawValue: mbWindowRaw) ?? .primary
         }
+        // 全局纯本地模式
+        localOnlyMode = defaults.object(forKey: Keys.localOnlyMode) as? Bool ?? false
         // 悬浮窗
         floatingEnabled = defaults.object(forKey: Keys.floatingEnabled) as? Bool ?? false
         // 刷新
@@ -788,39 +808,84 @@ final class SettingsStore {
         providerDisplaySettings[app] = settings
     }
 
-    /// 主窗口额度页是否展示该服务：总开关开着、服务提供额度周期、且额度页展示位开着。
+    /// 该额度服务是否支持「纯本地用量扫描」模式（有本机对话日志）。
+    func supportsLocalOnlyMode(_ app: QuotaApp) -> Bool {
+        Self.supportsLocalOnlyMode(app)
+    }
+
+    private static func supportsLocalOnlyMode(_ app: QuotaApp) -> Bool {
+        guard let usageApp = app.usageApp else { return false }
+        return UsageApp.localApps.contains(usageApp)
+    }
+
+    /// 单服务「纯本地」偏好原值。
+    func isProviderLocalOnly(_ app: QuotaApp) -> Bool {
+        guard supportsLocalOnlyMode(app) else { return false }
+        return providerDisplaySettings[app, default: .defaults(for: app)].localOnly
+    }
+
+    func setProviderLocalOnly(_ localOnly: Bool, for app: QuotaApp) {
+        guard supportsLocalOnlyMode(app) else { return }
+        var settings = providerDisplaySettings[app, default: .defaults(for: app)]
+        settings.localOnly = localOnly
+        providerDisplaySettings[app] = settings
+    }
+
+    /// 该服务当前是否因纯本地模式而停用在线请求（受全局闸门或单服务开关任一触发）。
+    /// 全局模式下，不支持本地扫描的服务也会返回 true，界面应把它呈现为“需要联网已暂停”。
+    func isEffectiveLocalOnly(for app: QuotaApp) -> Bool {
+        localOnlyMode || isProviderLocalOnly(app)
+    }
+
+    /// 主窗口额度页是否展示该服务：总开关开着、未处于纯本地模式、服务提供额度周期、且额度页展示位开着。
     func effectiveQuotaPageVisibility(for app: QuotaApp) -> Bool {
-        isProviderEnabled(app) && QuotaProviderDescriptor.supportsQuotaPage(app) && isProviderShownInQuotaPage(app)
+        !isEffectiveLocalOnly(for: app) && isProviderEnabled(app) && QuotaProviderDescriptor.supportsQuotaPage(app) && isProviderShownInQuotaPage(app)
     }
 
     func effectiveMenuBarVisibility(for app: QuotaApp) -> Bool {
-        isProviderEnabled(app) && isProviderShownInMenuBar(app)
+        !isEffectiveLocalOnly(for: app) && isProviderEnabled(app) && isProviderShownInMenuBar(app)
     }
 
     func effectivePopoverVisibility(for app: QuotaApp) -> Bool {
-        isProviderEnabled(app) && isProviderShownInPopover(app)
+        !isEffectiveLocalOnly(for: app) && isProviderEnabled(app) && isProviderShownInPopover(app)
     }
 
     func effectiveFloatingVisibility(for app: QuotaApp) -> Bool {
-        isProviderEnabled(app) && isProviderShownInFloatingHUD(app)
+        !isEffectiveLocalOnly(for: app) && isProviderEnabled(app) && isProviderShownInFloatingHUD(app)
     }
 
-    /// 只要菜单栏、弹出面板、已开启的桌面悬浮窗或主窗口额度页中至少有一个展示该 Agent，在线额度即处于活跃状态；
-    /// 生效展示位全部关闭时，停止后台额度刷新与低额度提醒，但保留用量统计与历史记录。
+    /// 桌面悬浮窗当前是否有可展示的在线 Agent。
+    var hasVisibleFloatingProvider: Bool {
+        orderedFloatingProviders.contains { effectiveFloatingVisibility(for: $0.app) }
+    }
+
+    /// 桌面悬浮窗是否应实际显示：总开关开着，且不是因纯本地模式而没有可展示的在线 Agent。
+    /// 非纯本地状态下全部取消悬浮窗勾选时仍保留原来的「未启用任何 Agent」空态。
+    var shouldShowFloatingHUD: Bool {
+        guard floatingEnabled else { return false }
+        if hasVisibleFloatingProvider { return true }
+        return !QuotaApp.allCases.contains { isEffectiveLocalOnly(for: $0) }
+    }
+
+    /// 只要菜单栏、弹出面板、已开启的桌面悬浮窗或主窗口额度页中至少有一个展示该 Agent，且未开启纯本地模式，
+    /// 在线额度即处于活跃状态；否则停止凭据读取、后台额度刷新与低额度提醒，仅保留本地用量统计与历史记录。
     func isQuotaActive(for app: QuotaApp) -> Bool {
         Self.isQuotaActive(
             providerDisplaySettings[app, default: .defaults(for: app)],
             app: app,
-            floatingEnabled: floatingEnabled
+            floatingEnabled: floatingEnabled,
+            localOnlyMode: localOnlyMode
         )
     }
 
     private static func isQuotaActive(
         _ display: ProviderDisplaySettings,
         app: QuotaApp,
-        floatingEnabled: Bool
+        floatingEnabled: Bool,
+        localOnlyMode: Bool
     ) -> Bool {
-        guard display.enabled else { return false }
+        guard !localOnlyMode, display.enabled else { return false }
+        if supportsLocalOnlyMode(app), display.localOnly { return false }
         return display.menuBar || display.popover || (floatingEnabled && display.floatingHUD)
             || (QuotaProviderDescriptor.supportsQuotaPage(app) && display.quotaPage)
     }
@@ -883,6 +948,7 @@ final class SettingsStore {
     /// 弹出面板费用和额度用满预估：「统计页」展示位开着，且有额度服务的还要总开关开着。
     /// 只由用户偏好决定，不叠加运行时账号状态，保证卸载 / 退出 Cursor 后偏好不被静默改写。
     func isUsageServiceVisible(_ app: UsageApp) -> Bool {
+        if localOnlyMode && !UsageApp.localApps.contains(app) { return false }
         guard isUsageShownInStats(app) else { return false }
         guard let quotaApp = QuotaApp.allCases.first(where: { $0.usageApp == app }) else { return true }
         return isProviderEnabled(quotaApp)
@@ -1060,6 +1126,7 @@ final class SettingsStore {
         static let menuBarShowCodex = "ccbar.settings.menuBarShowCodex"
         static let menuBarShowClaude = "ccbar.settings.menuBarShowClaude"
         static let menuBarWindow = "ccbar.settings.menuBarWindow"
+        static let localOnlyMode = "ccbar.settings.localOnlyMode"
         static let floatingEnabled = "ccbar.settings.floatingEnabled"
         static let floatingShowCodex = "ccbar.settings.floatingShowCodex"
         static let floatingShowClaude = "ccbar.settings.floatingShowClaude"

@@ -25,8 +25,7 @@ final class FloatingPanelController: NSObject {
 
     /// 根据当前设置同步显示 / 隐藏 / 行刷新
     func sync() {
-        let settings = SettingsStore.shared
-        if settings.floatingEnabled {
+        if SettingsStore.shared.shouldShowFloatingHUD {
             show()
         } else {
             hide()

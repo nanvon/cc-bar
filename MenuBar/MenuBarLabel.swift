@@ -144,7 +144,7 @@ enum MenuBarBadgeImage {
         image.lockFocus()
         NSColor.clear.setFill()
         NSRect(origin: .zero, size: image.size).fill()
-        if let img = MenuBarLogo.rawImage(named: "codex") {
+        if let img = MenuBarLogo.rawImage(named: "ccbar") {
             img.draw(in: NSRect(x: 0, y: floor((height - iconSize) / 2),
                                 width: iconSize, height: iconSize))
         }

@@ -415,6 +415,8 @@ final class AppState {
     /// 进行中的额度刷新轮数。大于 0 时周期变化触发的重建请求先攒在
     /// `batchedCycleRebuildReasons`，整轮结束后一次提交，同时滚动的 Codex / Claude 只重建一次。
     private var quotaRefreshBatchDepth = 0
+    /// 单服务进入纯本地后递增，让该服务切换前已开始的刷新在下一个异步边界停止继续发请求。
+    private var quotaRefreshGenerationByApp: [QuotaApp: UInt64] = [:]
     private var batchedCycleRebuildReasons: [String] = []
     /// 批次 C：额度持久化 coordinator，编码与原子写移出 MainActor。
     private let quotaPersistenceCoordinator = QuotaPersistenceCoordinator()
@@ -475,31 +477,38 @@ final class AppState {
         loadQuotaHistory()
         loadQuotaCycles()
         reloadImportedCodexAccounts()
+        let settings = SettingsStore.shared
         await usageService.bootstrap(appState: self)
-        await loadCodex()
-        maybeShowKeychainPrompt()
-        await loadClaude()
-        handleClaudeDesktopAccessRequest()
-        await loadAntigravity()
+        if !settings.isEffectiveLocalOnly(for: .codex) {
+            await loadCodex()
+        }
+        if !settings.isEffectiveLocalOnly(for: .claude) {
+            maybeShowKeychainPrompt()
+            await loadClaude()
+            handleClaudeDesktopAccessRequest()
+        }
+        if !settings.isEffectiveLocalOnly(for: .antigravity) {
+            await loadAntigravity()
+        }
         // 新安装时 Antigravity 只在检测到凭据时保持默认开启，未登录的机器不显示空卡片。
-        if SettingsStore.shared.isFreshInstall, antigravityAccount == nil {
+        if settings.isFreshInstall, antigravityAccount == nil {
             // 额度和用量一起关：只关额度时，下次启动的开关合并会按「任一项开着」把它重新打开。
-            SettingsStore.shared.setServiceEnabled(false, for: .antigravity)
+            settings.setServiceEnabled(false, for: .antigravity)
         }
         // Cursor 只读本机 SQLite，用于账号页和 Onboarding 的登录态检测；
-        // 是否请求其远端额度仍由 Provider / Stats 开关控制。
-        await loadCursor()
-        handleCursorAccessRequest()
-        await loadCommandCode(allowDuringTermination: true)
-        await loadOpenCodeGo(allowDuringTermination: true)
+        // 全局纯本地模式下跳过所有登录态读取与授权弹窗。
+        if !settings.localOnlyMode {
+            await loadCursor()
+            handleCursorAccessRequest()
+            await loadCommandCode(allowDuringTermination: true)
+            await loadOpenCodeGo(allowDuringTermination: true)
+        }
         recordCachedQuotaCycleObservations()
         logCredentialSummary()
 
-        if !SettingsStore.shared.didCompleteOnboarding {
+        if !settings.didCompleteOnboarding {
             shouldShowOnboarding = true
         }
-
-        let settings = SettingsStore.shared
         scheduler.start(
             appState: self,
             quotaInterval: settings.quotaInterval.seconds,
@@ -568,6 +577,36 @@ final class AppState {
         handleQuotaActivityChanges(previousActive: [app: wasActive])
     }
 
+    /// 全局或单服务「纯本地模式」切换后同步调度、悬浮窗、提醒与服务状态。
+    func handleLocalOnlyModeChange(previousActive: [QuotaApp: Bool]) {
+        let settings = SettingsStore.shared
+        if settings.localOnlyMode {
+            serviceStatusRefreshGeneration &+= 1
+        }
+        for app in QuotaApp.allCases where settings.isEffectiveLocalOnly(for: app) {
+            quotaRefreshGenerationByApp[app, default: 0] &+= 1
+        }
+        for app in [QuotaApp.codex, .claude, .cursor] where settings.isEffectiveLocalOnly(for: app) {
+            serviceStatuses.removeValue(forKey: app)
+        }
+        if settings.isEffectiveLocalOnly(for: .codex) {
+            for account in importedCodexAccounts {
+                importedAlertEntryVersions[account.id, default: 0] &+= 1
+                quotaNotifications.removeNotifications(
+                    accountKey: QuotaAlertIdentity.digest([account.id])
+                )
+            }
+        }
+        FloatingPanelController.shared.sync()
+        handleQuotaActivityChanges(previousActive: previousActive)
+        let anyBecameActive = previousActive.contains { pair in
+            !pair.value && settings.isQuotaActive(for: pair.key)
+        }
+        if anyBecameActive {
+            Task { await refreshServiceStatus() }
+        }
+    }
+
     func refreshNow() async {
         guard beginStateOperation() else { return }
         defer { activeStateOperations -= 1 }
@@ -606,8 +645,12 @@ final class AppState {
             showCursorUsage: settings.isUsageServiceVisible(.cursor),
             showCommandCode: settings.isQuotaActive(for: .commandCode),
             showOpenCodeGo: settings.isQuotaActive(for: .opencodeGo),
-            hasVisibleImported: importedCodexAccounts.contains(where: \.visibleInPopover)
+            hasVisibleImported: !settings.isEffectiveLocalOnly(for: .codex)
+                && importedCodexAccounts.contains(where: \.visibleInPopover)
         )
+        let refreshGenerations = Dictionary(uniqueKeysWithValues: QuotaApp.allCases.map {
+            ($0, quotaRefreshGenerationByApp[$0, default: 0])
+        })
         AppLog.debug(.quota, """
             refresh plan reason=\(reason) codex=\(plan.refreshCodex) claude=\(plan.refreshClaude) \
             antigravity=\(plan.refreshAntigravity) cursor=\(plan.refreshCursor) \
@@ -616,28 +659,54 @@ final class AppState {
             imported=\(plan.refreshImported)
             """)
         // 第一步串行读本地凭据。读取可能弹出钥匙串授权框，串行时一次只出现一个。
-        if plan.refreshCodex { await loadCodex() }
-        if plan.refreshClaude { await loadClaude() }
-        if plan.refreshAntigravity { await loadAntigravity() }
+        if plan.refreshCodex {
+            guard isQuotaRefreshCurrent(for: .codex, generation: refreshGenerations[.codex, default: 0]) else { return }
+            await loadCodex()
+        }
+        if plan.refreshClaude {
+            guard isQuotaRefreshCurrent(for: .claude, generation: refreshGenerations[.claude, default: 0]) else { return }
+            await loadClaude()
+        }
+        if plan.refreshAntigravity {
+            guard isQuotaRefreshCurrent(for: .antigravity, generation: refreshGenerations[.antigravity, default: 0]) else { return }
+            await loadAntigravity()
+        }
         if plan.needsCursorAuth {
+            guard isQuotaRefreshCurrent(for: .cursor, generation: refreshGenerations[.cursor, default: 0]) else { return }
             await loadCursor()
             handleCursorAccessRequest()
         }
-        if plan.refreshCommandCode { await loadCommandCode() }
-        if plan.refreshOpenCodeGo { await loadOpenCodeGo() }
-
+        if plan.refreshCommandCode {
+            guard isQuotaRefreshCurrent(for: .commandCode, generation: refreshGenerations[.commandCode, default: 0]) else { return }
+            await loadCommandCode()
+        }
+        if plan.refreshOpenCodeGo {
+            guard isQuotaRefreshCurrent(for: .opencodeGo, generation: refreshGenerations[.opencodeGo, default: 0]) else { return }
+            await loadOpenCodeGo()
+        }
         // 第二步各服务并发取数，一个服务超时不再推迟其他服务。子任务都回到 MainActor 执行，
         // 只在 await 处交错；各服务的 inFlight / 429 退避 / 最短间隔照常按服务独立判断。
         await withTaskGroup(of: Void.self) { group in
             if plan.refreshCodex || plan.refreshImported {
                 group.addTask { [weak self] in
                     guard let self else { return }
-                    if plan.refreshCodex { await self.loadCodexQuota(reason: reason) }
+                    guard await self.isQuotaRefreshCurrent(
+                        for: .codex,
+                        generation: refreshGenerations[.codex, default: 0]
+                    ) else { return }
+                    if plan.refreshCodex {
+                        await self.loadCodexQuota(reason: reason)
+                    }
                     // 导入账号与主账号同身份时镜像主账号本轮刚取到的快照，必须排在主 Codex 之后。
                     if plan.refreshImported {
+                        guard await self.isQuotaRefreshCurrent(
+                            for: .codex,
+                            generation: refreshGenerations[.codex, default: 0]
+                        ) else { return }
                         await self.loadAllImportedCodexQuotas(
                             reason: reason,
-                            canMirrorPrimary: plan.canMirrorPrimary
+                            canMirrorPrimary: plan.canMirrorPrimary,
+                            refreshGeneration: refreshGenerations[.codex, default: 0]
                         )
                     }
                 }
@@ -645,18 +714,31 @@ final class AppState {
             if plan.refreshClaude {
                 group.addTask { [weak self] in
                     guard let self else { return }
+                    guard await self.isQuotaRefreshCurrent(
+                        for: .claude,
+                        generation: refreshGenerations[.claude, default: 0]
+                    ) else { return }
                     await self.loadClaudeQuota(reason: reason)
                     await self.handleClaudeDesktopAccessRequest()
                 }
             }
             if plan.refreshAntigravity {
                 group.addTask { [weak self] in
-                    await self?.loadAntigravityQuota(reason: reason)
+                    guard let self else { return }
+                    guard await self.isQuotaRefreshCurrent(
+                        for: .antigravity,
+                        generation: refreshGenerations[.antigravity, default: 0]
+                    ) else { return }
+                    await self.loadAntigravityQuota(reason: reason)
                 }
             }
             if plan.needsCursorAuth {
                 group.addTask { [weak self] in
                     guard let self else { return }
+                    guard await self.isQuotaRefreshCurrent(
+                        for: .cursor,
+                        generation: refreshGenerations[.cursor, default: 0]
+                    ) else { return }
                     if plan.refreshCursor {
                         await self.loadCursorQuota(reason: reason)
                     }
@@ -664,6 +746,10 @@ final class AppState {
                     // get-filtered-usage-events 仍应照常拉取，否则统计页会永远停在"暂不可用"。
                     // 节流由 UsageService 自己的 inFlight / backoff 负责，不复用额度的刷新门禁。
                     if plan.refreshCursorUsage {
+                        guard await self.isQuotaRefreshCurrent(
+                            for: .cursor,
+                            generation: refreshGenerations[.cursor, default: 0]
+                        ) else { return }
                         let snapshot = await self.cursorQuota
                         await self.refreshCursorRemoteUsage(snapshot: snapshot)
                     }
@@ -671,12 +757,22 @@ final class AppState {
             }
             if plan.refreshCommandCode {
                 group.addTask { [weak self] in
-                    await self?.loadCommandCodeQuota(reason: reason)
+                    guard let self else { return }
+                    guard await self.isQuotaRefreshCurrent(
+                        for: .commandCode,
+                        generation: refreshGenerations[.commandCode, default: 0]
+                    ) else { return }
+                    await self.loadCommandCodeQuota(reason: reason)
                 }
             }
             if plan.refreshOpenCodeGo {
                 group.addTask { [weak self] in
-                    await self?.loadOpenCodeGoQuota(reason: reason)
+                    guard let self else { return }
+                    guard await self.isQuotaRefreshCurrent(
+                        for: .opencodeGo,
+                        generation: refreshGenerations[.opencodeGo, default: 0]
+                    ) else { return }
+                    await self.loadOpenCodeGoQuota(reason: reason)
                 }
             }
         }
@@ -685,18 +781,30 @@ final class AppState {
         scheduleQuotaPersistenceFlush()
     }
 
+    private func isQuotaRefreshCurrent(for app: QuotaApp, generation: UInt64) -> Bool {
+        !SettingsStore.shared.isEffectiveLocalOnly(for: app)
+            && quotaRefreshGenerationByApp[app, default: 0] == generation
+    }
+
     /// 并发拉取 OpenAI / Anthropic / Cursor 官方状态。
     func refreshServiceStatus() async {
+        let settings = SettingsStore.shared
+        guard !settings.localOnlyMode else { return }
         guard beginStateOperation() else { return }
         defer { activeStateOperations -= 1 }
         serviceStatusRefreshGeneration += 1
         let generation = serviceStatusRefreshGeneration
-        async let codex = Self.fetchServiceStatus(url: ServiceStatusClient.openAIStatusURL, tag: "openai")
-        async let claude = Self.fetchServiceStatus(url: ServiceStatusClient.anthropicStatusURL, tag: "anthropic")
-        async let cursor = Self.fetchServiceStatus(url: ServiceStatusClient.cursorStatusURL, tag: "cursor")
+        let fetchCodex = !settings.isEffectiveLocalOnly(for: .codex)
+        let fetchClaude = !settings.isEffectiveLocalOnly(for: .claude)
+        let fetchCursor = !settings.isEffectiveLocalOnly(for: .cursor)
+        guard fetchCodex || fetchClaude || fetchCursor else { return }
+        async let codex: ServiceStatus? = fetchCodex ? Self.fetchServiceStatus(url: ServiceStatusClient.openAIStatusURL, tag: "openai") : nil
+        async let claude: ServiceStatus? = fetchClaude ? Self.fetchServiceStatus(url: ServiceStatusClient.anthropicStatusURL, tag: "anthropic") : nil
+        async let cursor: ServiceStatus? = fetchCursor ? Self.fetchServiceStatus(url: ServiceStatusClient.cursorStatusURL, tag: "cursor") : nil
         let results: [(QuotaApp, ServiceStatus?)] = await [(.codex, codex), (.claude, claude), (.cursor, cursor)]
         guard generation == serviceStatusRefreshGeneration else { return }
         for (app, result) in results {
+            guard !settings.isEffectiveLocalOnly(for: app) else { continue }
             if let result {
                 serviceStatuses[app] = result
             } else if var previous = serviceStatuses[app] {
@@ -1141,22 +1249,30 @@ final class AppState {
     /// 对所有 `visibleInPopover` 为 true 的导入账号并发拉一遍配额,并发上限 3。
     private func loadAllImportedCodexQuotas(
         reason: QuotaRefreshReason,
-        canMirrorPrimary: Bool
+        canMirrorPrimary: Bool,
+        refreshGeneration: UInt64
     ) async {
+        guard isQuotaRefreshCurrent(for: .codex, generation: refreshGeneration) else { return }
         let visible = importedCodexAccounts.filter(\.visibleInPopover)
         guard !visible.isEmpty else { return }
         let maxConcurrent = 3
         var index = 0
         while index < visible.count {
+            guard isQuotaRefreshCurrent(for: .codex, generation: refreshGeneration) else { return }
             let batch = Array(visible[index..<min(index + maxConcurrent, visible.count)])
             await withTaskGroup(of: Void.self) { group in
                 for account in batch {
                     group.addTask { [weak self] in
                         guard let self else { return }
+                        guard await self.isQuotaRefreshCurrent(
+                            for: .codex,
+                            generation: refreshGeneration
+                        ) else { return }
                         await self.loadImportedCodexQuota(
                             account: account,
                             reason: reason,
-                            canMirrorPrimary: canMirrorPrimary
+                            canMirrorPrimary: canMirrorPrimary,
+                            refreshGeneration: refreshGeneration
                         )
                     }
                 }
@@ -1168,8 +1284,10 @@ final class AppState {
     private func loadImportedCodexQuota(
         account: ImportedCodexAccount,
         reason: QuotaRefreshReason,
-        canMirrorPrimary: Bool
+        canMirrorPrimary: Bool,
+        refreshGeneration: UInt64
     ) async {
+        guard isQuotaRefreshCurrent(for: .codex, generation: refreshGeneration) else { return }
         if canMirrorPrimary, importedCodexIdentityMatchesPrimary(account) {
             mirrorPrimaryCodexQuota(toImportedId: account.id)
             syncPrimaryCodexTokensToImported(id: account.id)
@@ -1196,6 +1314,7 @@ final class AppState {
                 refreshToken: tokens.refreshToken,
                 writeBack: .importedAccount(id: account.id)
             )
+            guard isQuotaRefreshCurrent(for: .codex, generation: refreshGeneration) else { return }
             guard importedAlertEntryVersions[account.id, default: 0] == alertEntryVersion else { return }
             switch refreshed {
             case .success(let t):
@@ -1205,10 +1324,12 @@ final class AppState {
                 return
             }
         }
+        guard isQuotaRefreshCurrent(for: .codex, generation: refreshGeneration) else { return }
         let result = await CodexQuotaClient.fetch(
             accessToken: activeToken,
             accountId: isPAT ? nil : account.chatgptAccountId
         )
+        guard isQuotaRefreshCurrent(for: .codex, generation: refreshGeneration) else { return }
         guard importedAlertEntryVersions[account.id, default: 0] == alertEntryVersion,
               importedCodexAccounts.contains(where: { $0.id == account.id && $0.visibleInPopover }) else { return }
         switch result {
@@ -1323,6 +1444,7 @@ final class AppState {
         reason: QuotaRefreshReason,
         alertEntryVersion: UInt64
     ) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .codex) else { return }
         let now = Date()
         guard ResetCreditsRefreshPolicy.shouldRefresh(
             attempt: codexResetCreditsAttempt,
@@ -1357,6 +1479,7 @@ final class AppState {
         reason: QuotaRefreshReason,
         alertEntryVersion: UInt64
     ) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .codex) else { return }
         let now = Date()
         guard ResetCreditsRefreshPolicy.shouldRefresh(
             attempt: importedCodexResetCreditsAttempts[account.id],
@@ -1756,6 +1879,7 @@ final class AppState {
     }
 
     private func loadCodex() async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .codex) else { return }
         guard beginStateOperation(allowDuringTermination: true) else { return }
         defer { activeStateOperations -= 1 }
         do {
@@ -1816,6 +1940,7 @@ final class AppState {
     /// 没有本地凭据文件、且尚未提示过时,先用一个模态 alert 告诉用户
     /// 接下来会弹出系统 Keychain 授权窗口,避免一上来就被系统弹窗吓到。
     private func maybeShowKeychainPrompt() {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .claude) else { return }
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/.credentials.json")
         let hasFile = FileManager.default.fileExists(atPath: url.path)
@@ -1838,6 +1963,7 @@ final class AppState {
     /// CCBar 自己的说明，用户选「继续」后再刷新一次，系统授权框随之出现。
     /// 说明框异步弹出，不阻塞本轮刷新。
     private func handleClaudeDesktopAccessRequest() {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .claude) else { return }
         claudeDesktopAccessDenied = ClaudeDesktopAuth.hasUserDeniedAccess
             && ClaudeDesktopAuth.hasCredentialMaterial
         guard ClaudeDesktopAuth.takeExplanationRequest() else { return }
@@ -1884,6 +2010,7 @@ final class AppState {
     /// 有 CLI 凭据就用它（邮箱等身份信息更全），完全没有时改从 Claude Desktop 认
     /// 账号——只用 Desktop、从没跑过 `claude` 的用户不该被判成"未配置 Claude"。
     private func loadClaude() async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .claude) else { return }
         guard beginStateOperation(allowDuringTermination: true) else { return }
         defer { activeStateOperations -= 1 }
         do {
@@ -1986,6 +2113,7 @@ final class AppState {
     }
 
     private func loadAntigravity() async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .antigravity) else { return }
         guard beginStateOperation(allowDuringTermination: true) else { return }
         defer { activeStateOperations -= 1 }
         do {
@@ -2034,6 +2162,7 @@ final class AppState {
     }
 
     private func loadCursor() async {
+        guard !SettingsStore.shared.localOnlyMode else { return }
         guard beginStateOperation(allowDuringTermination: true) else { return }
         defer { activeStateOperations -= 1 }
         // 登录态加密时要读钥匙串：Cursor 开着，或用户已走过授权说明时才读；
@@ -2089,6 +2218,7 @@ final class AppState {
     /// CCBar 自己的说明，用户选「继续」后再读一次，系统授权框随之出现。
     /// 说明框异步弹出，不阻塞本轮刷新。
     private func handleCursorAccessRequest() {
+        guard !SettingsStore.shared.localOnlyMode else { return }
         guard CursorAuth.takeExplanationRequest() else { return }
         Task { @MainActor [weak self] in
             self?.presentCursorAccessExplanation()
@@ -2140,6 +2270,7 @@ final class AppState {
     }
 
     func loadCommandCode(allowDuringTermination: Bool = false) async {
+        guard !SettingsStore.shared.localOnlyMode else { return }
         guard beginStateOperation(allowDuringTermination: allowDuringTermination) else { return }
         defer { activeStateOperations -= 1 }
         let pref = SettingsStore.shared.commandCodeCredentialPreference
@@ -2193,6 +2324,7 @@ final class AppState {
     /// 只读 OpenCode / Pi 的 auth.json、环境变量或 cc-bar 钥匙串里的手动 key。
     /// key 变化（含启动时与缓存的账号键不一致）先清掉旧快照，避免新 key 显示旧额度。
     func loadOpenCodeGo(allowDuringTermination: Bool = false) async {
+        guard !SettingsStore.shared.localOnlyMode else { return }
         guard beginStateOperation(allowDuringTermination: allowDuringTermination) else { return }
         defer { activeStateOperations -= 1 }
         let pref = SettingsStore.shared.opencodeGoCredentialPreference
@@ -2232,6 +2364,7 @@ final class AppState {
     }
 
     private func loadCodexQuota(reason: QuotaRefreshReason) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .codex) else { return }
         guard beginQuotaRefresh(.codex, reason: reason) else { return }
         let alertEntryVersion = codexAlertEntryVersion
         let alertSettingsVersion = SettingsStore.shared.quotaAlertRuntimeVersion
@@ -2256,6 +2389,7 @@ final class AppState {
                 refreshToken: account.refreshToken,
                 idToken: account.idToken
             )
+            guard !SettingsStore.shared.isEffectiveLocalOnly(for: .codex) else { return }
             guard codexAlertEntryVersion == alertEntryVersion else { return }
             switch refreshed {
             case .success(let t):
@@ -2324,6 +2458,7 @@ final class AppState {
     }
 
     private func loadClaudeQuota(reason: QuotaRefreshReason) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .claude) else { return }
         guard beginQuotaRefresh(.claude, reason: reason) else { return }
         let initialVersion = primaryQuotaAlertVersion(for: .claude)
         let alertSettingsVersion = SettingsStore.shared.quotaAlertRuntimeVersion
@@ -2344,6 +2479,7 @@ final class AppState {
             return
         }
         let refreshed = await ClaudeTokenRefresher.ensureFreshAccessToken(account: &account)
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .claude) else { return }
         guard primaryQuotaAlertVersion(for: .claude) == initialVersion else { return }
         let activeToken: String
         switch refreshed {
@@ -2372,6 +2508,7 @@ final class AppState {
 
     /// 额度取数成功后按需查一次 profile（套餐与邮箱）。失败只记日志，不影响额度状态，也不参与 429 退避。
     private func refreshClaudeProfileIfNeeded(account: ClaudeAccount, accessToken: String) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .claude) else { return }
         if let attempt = claudeProfileAttempt, attempt.token == accessToken {
             let interval = attempt.succeeded ? claudeProfileRefreshInterval : claudeProfileRetryInterval
             if Date().timeIntervalSince(attempt.at) < interval { return }
@@ -2404,6 +2541,7 @@ final class AppState {
     }
 
     private func loadAntigravityQuota(reason: QuotaRefreshReason) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .antigravity) else { return }
         guard beginQuotaRefresh(.antigravity, reason: reason) else { return }
         let alertSettingsVersion = SettingsStore.shared.quotaAlertRuntimeVersion
         defer { antigravityRefreshState.inFlight = false }
@@ -2447,6 +2585,7 @@ final class AppState {
     }
 
     private func loadCursorQuota(reason: QuotaRefreshReason) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .cursor) else { return }
         guard beginQuotaRefresh(.cursor, reason: reason) else { return }
         let alertEntryVersion = primaryQuotaAlertVersion(for: .cursor)
         let alertSettingsVersion = SettingsStore.shared.quotaAlertRuntimeVersion
@@ -2494,6 +2633,7 @@ final class AppState {
     }
 
     private func loadCommandCodeQuota(reason: QuotaRefreshReason) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .commandCode) else { return }
         guard beginQuotaRefresh(.commandCode, reason: reason) else { return }
         let alertEntryVersion = primaryQuotaAlertVersion(for: .commandCode)
         let alertSettingsVersion = SettingsStore.shared.quotaAlertRuntimeVersion
@@ -2556,6 +2696,7 @@ final class AppState {
     }
 
     private func loadOpenCodeGoQuota(reason: QuotaRefreshReason) async {
+        guard !SettingsStore.shared.isEffectiveLocalOnly(for: .opencodeGo) else { return }
         guard beginQuotaRefresh(.opencodeGo, reason: reason) else { return }
         let alertEntryVersion = primaryQuotaAlertVersion(for: .opencodeGo)
         let alertSettingsVersion = SettingsStore.shared.quotaAlertRuntimeVersion

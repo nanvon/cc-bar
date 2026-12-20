@@ -28,6 +28,9 @@ struct SettingsServicesView: View {
                     .monospacedDigit()
             }
 
+            localOnlyModeCard(settings: settings)
+                .id("services-local-only")
+
             // 已检测 Agent 分组
             ServiceListCard(
                 title: tr("Detected on this Mac", "正在使用"),
@@ -165,13 +168,108 @@ struct SettingsServicesView: View {
             )
             .reorderDragSource(reorder)
 
-            if entry.id == .quota(.codex) {
+            if entry.id == .quota(.codex), !settings.isEffectiveLocalOnly(for: .codex) {
                 ImportedCodexAccountsView()
             }
         }
     }
 
+    // MARK: - Local-Only Mode Card
+
+    private func localOnlyModeCard(settings: SettingsStore) -> some View {
+        let isOn = settings.localOnlyMode
+        let isHighlighted = highlightedSection == "services-local-only"
+
+        return HStack(alignment: .center, spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .fill(isOn ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.055))
+                Image(systemName: isOn ? "lock.shield.fill" : "lock.shield")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+            }
+            .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(tr("Local-only mode", "纯本地模式"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    if isOn {
+                        Text(tr("Active", "已开启"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                    }
+                }
+                Text(
+                    isOn
+                        ? tr(
+                            "No automatic credential reads, quota queries, remote usage, or status checks. Only local conversation logs are scanned; your saved display preferences are kept. Manual update and price catalog actions still use the network.",
+                            "不会自动读取账号凭据、查询在线额度、拉取远程用量或服务状态，仅扫描本机对话记录；原有显示偏好已保留，关闭后自动恢复。手动检查更新和更新价格目录仍会联网。"
+                        )
+                        : tr(
+                            "Pause all online quota checks, account credential reads, remote usage, and status polling across every agent, and scan local conversation logs only.",
+                            "一键暂停所有 Agent 的在线额度查询、账号凭据读取、远程用量与服务状态轮询，仅扫描本机对话记录。"
+                        )
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Toggle(tr("Local-only mode", "纯本地模式"), isOn: localOnlyModeBinding(settings: settings))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(.accentColor)
+                .fixedSize()
+        }
+        .padding(.horizontal, SettingsLayout.cardHorizontalPadding)
+        .padding(.vertical, 12)
+        .ccPanel(cornerRadius: 12)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isHighlighted ? Color.accentColor.opacity(0.65) : (isOn ? Color.accentColor.opacity(0.28) : Color.clear),
+                    lineWidth: isHighlighted ? 1.5 : 1
+                )
+                .animation(.easeInOut(duration: 0.25), value: isHighlighted)
+        )
+    }
+
     // MARK: - Bindings
+
+    private func localOnlyModeBinding(settings: SettingsStore) -> Binding<Bool> {
+        Binding(
+            get: { settings.localOnlyMode },
+            set: { newValue in
+                let previousActive = Dictionary(
+                    uniqueKeysWithValues: QuotaApp.allCases.map { ($0, settings.isQuotaActive(for: $0)) }
+                )
+                settings.localOnlyMode = newValue
+                appState.handleLocalOnlyModeChange(previousActive: previousActive)
+                usageSettingsDidChange(.cursor, quotaRefreshHandled: settings.isQuotaActive(for: .cursor))
+            }
+        )
+    }
+
+    private func localOnlyBinding(for app: QuotaApp, settings: SettingsStore) -> Binding<Bool> {
+        Binding(
+            get: { settings.isProviderLocalOnly(app) },
+            set: { newValue in
+                let previousActive = Dictionary(
+                    uniqueKeysWithValues: QuotaApp.allCases.map { ($0, settings.isQuotaActive(for: $0)) }
+                )
+                settings.setProviderLocalOnly(newValue, for: app)
+                appState.handleLocalOnlyModeChange(previousActive: previousActive)
+            }
+        )
+    }
 
     /// 额度服务的总开关：同时决定在线额度和「统计页」用量是否生效。
     private func serviceEnabledBinding(for app: QuotaApp, settings: SettingsStore) -> Binding<Bool> {
@@ -180,6 +278,7 @@ struct SettingsServicesView: View {
             set: { newValue in
                 let wasActive = settings.isQuotaActive(for: app)
                 settings.setProviderEnabled(newValue, for: app)
+                FloatingPanelController.shared.sync()
                 appState.handleQuotaActivityChange(for: app, wasActive: wasActive)
                 if let usageApp = app.usageApp {
                     usageSettingsDidChange(usageApp, quotaRefreshHandled: settings.isQuotaActive(for: app))
@@ -353,12 +452,22 @@ struct SettingsServicesView: View {
         let email = PrivacyDisplay.isEnabled ? nil : info.email
         let plan = info.plan.flatMap { $0.isEmpty ? nil : $0 }
 
-        var sourceLines = [quotaSourceHelp(for: app)]
-        let claudeDesktopDenied = app == .claude && appState.claudeDesktopAccessDenied
+        let supportsLocalOnly = settings.supportsLocalOnlyMode(app)
+        let globalLocalOnly = settings.localOnlyMode
+        let effectiveLocalOnly = supportsLocalOnly && settings.isEffectiveLocalOnly(for: app)
+        let isOnlineOnlyPaused = globalLocalOnly && !supportsLocalOnly
+
+        var sourceLines: [String] = effectiveLocalOnly
+            ? [tr(
+                "Local-only mode is on: account sign-in is not read, and no online quota or status requests are sent for this service.",
+                "已开启纯本地模式：不会读取账号登录状态，也不会向该服务发送任何在线额度或状态请求。"
+            )]
+            : [quotaSourceHelp(for: app)]
+        let claudeDesktopDenied = !effectiveLocalOnly && app == .claude && appState.claudeDesktopAccessDenied
         let authorizeClaudeDesktop = ServiceAction(title: tr("Authorize…", "授权…")) {
             appState.authorizeClaudeDesktopAccess()
         }
-        let cursorKeychainRequired = app == .cursor && appState.cursorKeychainAccessRequired
+        let cursorKeychainRequired = !isOnlineOnlyPaused && app == .cursor && appState.cursorKeychainAccessRequired
         var isDetected: Bool
         switch app {
         case .codex, .claude:
@@ -370,7 +479,7 @@ struct SettingsServicesView: View {
                      "用量：读取 ~/.claude/projects 中的对话记录，在本机计算 Token 和费用。"))
             isDetected = info.signedIn
                 || records != .missing
-                || (app == .codex && !appState.importedCodexAccounts.isEmpty)
+                || (!effectiveLocalOnly && app == .codex && !appState.importedCodexAccounts.isEmpty)
         case .cursor:
             sourceLines.append(tr("Usage: fetches usage records from your Cursor account online.",
                                   "用量：联网读取 Cursor 账号的用量记录。"))
@@ -391,18 +500,33 @@ struct SettingsServicesView: View {
             ))
             isDetected = info.signedIn
         }
-        if let offHint = offHint(for: app), !settings.isProviderEnabled(app) {
+        if (effectiveLocalOnly || isOnlineOnlyPaused), settings.isProviderEnabled(app) {
+            isDetected = true
+        }
+        if isOnlineOnlyPaused {
+            sourceLines.append(tr(
+                "Requires network access and is paused while Local-only mode is turned on.",
+                "该服务需要联网，全局纯本地模式下已暂停。"
+            ))
+        } else if !effectiveLocalOnly, let offHint = offHint(for: app), !settings.isProviderEnabled(app) {
             sourceLines.append(offHint)
-        } else if settings.isProviderEnabled(app) && !settings.isQuotaActive(for: app) {
+        } else if !effectiveLocalOnly, settings.isProviderEnabled(app) && !settings.isQuotaActive(for: app) {
             sourceLines.append(tr(
                 "Quota isn't shown anywhere, so online quota refresh and alerts are paused.",
                 "额度没有在任何位置显示，已暂停在线额度刷新与提醒。"
             ))
         }
         // 总开关开着、但额度展示位全关：行内直接说明额度已暂停，用户不用打开数据来源弹窗才知道。
-        let statusNote: String? = settings.isProviderEnabled(app) && !settings.isQuotaActive(for: app)
-            ? tr("Quota paused", "额度已暂停")
-            : nil
+        let statusNote: String?
+        if isOnlineOnlyPaused {
+            statusNote = tr("Requires network · paused", "需要联网 · 已暂停")
+        } else if effectiveLocalOnly {
+            statusNote = globalLocalOnly ? tr("Controlled globally", "由全局控制") : nil
+        } else if settings.isProviderEnabled(app) && !settings.isQuotaActive(for: app) {
+            statusNote = tr("Quota paused", "额度已暂停")
+        } else {
+            statusNote = nil
+        }
         if claudeDesktopDenied {
             isDetected = true
             if info.signedIn {
@@ -415,7 +539,13 @@ struct SettingsServicesView: View {
 
         let badge: String?
         let subtitle: String
-        if claudeDesktopDenied, !info.signedIn {
+        if isOnlineOnlyPaused {
+            badge = nil
+            subtitle = tr("No local statistics · online service paused", "无本机统计 · 在线服务已暂停")
+        } else if effectiveLocalOnly {
+            badge = nil
+            subtitle = localOnlySubtitle(for: app)
+        } else if claudeDesktopDenied, !info.signedIn {
             badge = nil
             subtitle = tr("Not allowed to read Claude Desktop's sign-in", "未授权读取 Claude 桌面版登录")
         } else if cursorKeychainRequired {
@@ -436,24 +566,30 @@ struct SettingsServicesView: View {
             }
         }
 
-        let error = settings.isQuotaActive(for: app) && info.signedIn ? appState.quotaError(for: app) : nil
+        let error = !effectiveLocalOnly && !isOnlineOnlyPaused && settings.isQuotaActive(for: app) && info.signedIn
+            ? appState.quotaError(for: app)
+            : nil
 
         var actions: [ServiceAction] = []
-        if app == .codex, info.signedIn {
-            actions.append(ServiceAction(title: tr("Reset Credits…", "额度重置次数…"), action: onShowCodexResetCredits))
-        }
-        if app == .commandCode {
-            actions.append(ServiceAction(title: tr("Enter Credentials…", "填写凭据…"), action: onShowCommandCodeSheet))
-        }
-        if app == .opencodeGo {
-            actions.append(ServiceAction(title: tr("Enter Credentials…", "填写凭据…"), action: onShowOpenCodeGoSheet))
-        }
-        if claudeDesktopDenied, info.signedIn {
-            actions.append(authorizeClaudeDesktop)
+        if !effectiveLocalOnly && !isOnlineOnlyPaused {
+            if app == .codex, info.signedIn {
+                actions.append(ServiceAction(title: tr("Reset Credits…", "额度重置次数…"), action: onShowCodexResetCredits))
+            }
+            if app == .commandCode {
+                actions.append(ServiceAction(title: tr("Enter Credentials…", "填写凭据…"), action: onShowCommandCodeSheet))
+            }
+            if app == .opencodeGo {
+                actions.append(ServiceAction(title: tr("Enter Credentials…", "填写凭据…"), action: onShowOpenCodeGoSheet))
+            }
+            if claudeDesktopDenied, info.signedIn {
+                actions.append(authorizeClaudeDesktop)
+            }
         }
 
         let connectAction: ServiceAction?
-        if claudeDesktopDenied {
+        if effectiveLocalOnly || isOnlineOnlyPaused {
+            connectAction = nil
+        } else if claudeDesktopDenied {
             connectAction = authorizeClaudeDesktop
         } else if cursorKeychainRequired {
             connectAction = ServiceAction(title: tr("Authorize…", "授权…")) {
@@ -475,7 +611,7 @@ struct SettingsServicesView: View {
             title: provider.title,
             badge: badge,
             subtitle: subtitle,
-            footnote: app == .antigravity
+            footnote: app == .antigravity && !effectiveLocalOnly
                 ? tr(
                     "Quota uses official agy CLI (≥5m); chats read locally. Without agy, local usage only.",
                     "额度仅通过官方 agy CLI 低频查询（最短 5 分钟），本地对话只读；未装 agy 只计用量。"
@@ -487,6 +623,10 @@ struct SettingsServicesView: View {
             sourceLines: sourceLines,
             actions: actions,
             statusNote: statusNote,
+            supportsLocalOnly: supportsLocalOnly,
+            isLocalOnly: supportsLocalOnly ? localOnlyBinding(for: app, settings: settings) : nil,
+            globalLocalOnly: globalLocalOnly,
+            isOnlineOnlyPaused: isOnlineOnlyPaused,
             isEnabled: serviceEnabledBinding(for: app, settings: settings),
             toggleHelp: toggleHelp(for: app),
             showInMenuBar: provider.supportsMenuBar ? menuBarBinding(for: app, settings: settings) : nil,
@@ -551,6 +691,10 @@ struct SettingsServicesView: View {
             sourceLines: [source],
             actions: [],
             statusNote: nil,
+            supportsLocalOnly: false,
+            isLocalOnly: nil,
+            globalLocalOnly: settings.localOnlyMode,
+            isOnlineOnlyPaused: false,
             isEnabled: statsBinding(for: app, settings: settings),
             toggleHelp: defaultToggleHelp,
             showInMenuBar: nil,
@@ -576,6 +720,25 @@ struct SettingsServicesView: View {
             "When on, checks quota via the official agy CLI (/usage, at least 5 min apart) and reads local chats only—no direct Google API calls or token renewal. Turning off stops updates and hides data; saved usage is kept.",
             "开启后仅通过官方 agy CLI（/usage，最短间隔 5 分钟）低频查额度，并只读本地对话统计（不直连 Google、不自刷令牌）；关闭后停止更新并隐藏数据，已保存用量会保留。"
         )
+    }
+
+    private func localOnlySubtitle(for app: QuotaApp) -> String {
+        guard let usageApp = app.usageApp else {
+            return tr("Local-only mode · no online requests", "纯本地模式 · 不联网")
+        }
+        let records = localRecordState(for: usageApp)
+        let path: String = switch app {
+        case .codex: "~/.codex/sessions"
+        case .claude: "~/.claude/projects"
+        case .antigravity: "~/.gemini"
+        default: ""
+        }
+        if records == .missing {
+            return tr("No local records found · no online requests", "暂未找到本机记录 · 不联网")
+        }
+        return path.isEmpty
+            ? tr("Local logs only", "仅扫描本机")
+            : tr("Local logs only · \(path)", "仅扫描本机 · \(path)")
     }
 
     private func statsHelp(for app: UsageApp) -> String {
@@ -686,6 +849,7 @@ private struct ServiceListCard<Content: View>: View {
                     columnHeader(tr("Alerts", "提醒"), width: ServiceRowMetrics.alert)
                     Color.clear.frame(width: ServiceRowMetrics.info, height: 1)
                     columnHeader(tr("Active", "启用"), width: ServiceRowMetrics.toggle)
+                    columnHeader(tr("Mode", "模式"), width: ServiceRowMetrics.mode)
                 }
             }
             .padding(.leading, SettingsLayout.cardHorizontalPadding)
@@ -741,6 +905,10 @@ private struct ServiceEntry: Identifiable {
     let actions: [ServiceAction]
     /// 名称后的状态说明，如总开关开着但额度展示位全关时的「额度已暂停」。
     let statusNote: String?
+    let supportsLocalOnly: Bool
+    let isLocalOnly: Binding<Bool>?
+    let globalLocalOnly: Bool
+    let isOnlineOnlyPaused: Bool
     /// 每个服务一个总开关：额度服务对应 `ProviderDisplaySettings.enabled`，只有用量的服务对应统计页偏好。
     let isEnabled: Binding<Bool>
     let toggleHelp: String
@@ -754,6 +922,7 @@ private struct ServiceEntry: Identifiable {
     let alertsEnabled: Binding<Bool>?
 
     var isActive: Bool { isEnabled.wrappedValue }
+    var isEffectiveLocalOnly: Bool { supportsLocalOnly && (globalLocalOnly || (isLocalOnly?.wrappedValue ?? false)) }
 }
 
 private struct ServiceAction {
@@ -870,56 +1039,60 @@ private struct ServiceRowView: View {
 
             // 菜单栏、弹出面板、悬浮窗、额度页与统计页展示位按钮（等宽对齐列头）
             HStack(spacing: ServiceRowMetrics.destinationItemGap) {
-                destinationToggle(
-                    binding: entry.showInMenuBar,
-                    label: tr("Menu Bar", "菜单栏"),
-                    accessibilityName: tr("Menu Bar", "菜单栏"),
-                    unavailable: false,
-                    unavailableMessage: nil
-                )
-                destinationToggle(
-                    binding: entry.showInPopover,
-                    label: tr("Popover", "弹出面板"),
-                    accessibilityName: tr("Popover", "弹出面板"),
-                    unavailable: false,
-                    unavailableMessage: nil
-                )
-                destinationToggle(
-                    binding: entry.showInFloatingHUD,
-                    label: tr("HUD", "悬浮窗"),
-                    accessibilityName: tr("Floating HUD", "悬浮窗"),
-                    unavailable: !floatingHUDGloballyEnabled,
-                    unavailableMessage: floatingDisabledHelp
-                )
-                destinationToggle(
-                    binding: entry.showInQuotaPage,
-                    label: tr("Quota", "额度页"),
-                    accessibilityName: tr("Quota page", "额度页"),
-                    unavailable: false,
-                    unavailableMessage: nil
-                )
+                if entry.isEffectiveLocalOnly {
+                    localOnlyDestinationsPlaceholder
+                } else {
+                    destinationToggle(
+                        binding: entry.showInMenuBar,
+                        label: tr("Menu Bar", "菜单栏"),
+                        accessibilityName: tr("Menu Bar", "菜单栏"),
+                        unavailable: entry.isOnlineOnlyPaused,
+                        unavailableMessage: onlineOnlyPausedHelp
+                    )
+                    destinationToggle(
+                        binding: entry.showInPopover,
+                        label: tr("Popover", "弹出面板"),
+                        accessibilityName: tr("Popover", "弹出面板"),
+                        unavailable: entry.isOnlineOnlyPaused,
+                        unavailableMessage: onlineOnlyPausedHelp
+                    )
+                    destinationToggle(
+                        binding: entry.showInFloatingHUD,
+                        label: tr("HUD", "悬浮窗"),
+                        accessibilityName: tr("Floating HUD", "悬浮窗"),
+                        unavailable: entry.isOnlineOnlyPaused || !floatingHUDGloballyEnabled,
+                        unavailableMessage: entry.isOnlineOnlyPaused ? onlineOnlyPausedHelp : floatingDisabledHelp
+                    )
+                    destinationToggle(
+                        binding: entry.showInQuotaPage,
+                        label: tr("Quota", "额度页"),
+                        accessibilityName: tr("Quota page", "额度页"),
+                        unavailable: entry.isOnlineOnlyPaused,
+                        unavailableMessage: onlineOnlyPausedHelp
+                    )
+                }
                 destinationToggle(
                     binding: entry.showInStats,
                     label: tr("Stats", "统计页"),
                     accessibilityName: tr("Statistics", "统计页"),
-                    unavailable: false,
-                    unavailableMessage: nil,
+                    unavailable: entry.isOnlineOnlyPaused,
+                    unavailableMessage: onlineOnlyPausedHelp,
                     help: entry.statsHelp
                 )
             }
             .frame(width: ServiceRowMetrics.destinationsWidth, alignment: .center)
-            .opacity(isEnabled ? 1 : 0.38)
+            .opacity(isEnabled && !entry.isOnlineOnlyPaused ? 1 : 0.38)
 
             Group {
                 if let alerts = entry.alertsEnabled {
                     AlertBellToggle(
                         title: entry.title,
                         isOn: alerts,
-                        disabled: !isEnabled,
+                        disabled: !isEnabled || entry.isEffectiveLocalOnly || entry.isOnlineOnlyPaused,
                         globallyEnabled: alertsGloballyEnabled,
                         onOpenAlertsSettings: onOpenAlertsSettings
                     )
-                    .opacity(isEnabled ? 1 : 0.38)
+                    .opacity(isEnabled && !entry.isEffectiveLocalOnly && !entry.isOnlineOnlyPaused ? 1 : 0.38)
                 } else {
                     Color.clear.frame(height: 22)
                 }
@@ -937,11 +1110,72 @@ private struct ServiceRowView: View {
                 .fixedSize()
                 .help(entry.toggleHelp)
                 .frame(width: ServiceRowMetrics.toggle, alignment: .center)
+
+            Group {
+                if entry.supportsLocalOnly {
+                    serviceModeControl
+                } else {
+                    Color.clear.frame(height: 22)
+                }
+            }
+            .frame(width: ServiceRowMetrics.mode, alignment: .center)
         }
         .padding(.leading, ServiceRowMetrics.leadingPadding)
         .padding(.trailing, ServiceRowMetrics.trailingPadding)
         .padding(.vertical, 12)
         .frame(minHeight: 58)
+    }
+
+    @ViewBuilder
+    private var serviceModeControl: some View {
+        if entry.globalLocalOnly {
+            ServiceModeSegmentedControl(
+                isLocalOnly: true,
+                isInteractive: false,
+                help: tr("Controlled by global Local-only mode above.", "受上方全局「纯本地模式」控制。"),
+                onChange: { _ in }
+            )
+        } else if let binding = entry.isLocalOnly {
+            let isLocal = binding.wrappedValue
+            ServiceModeSegmentedControl(
+                isLocalOnly: isLocal,
+                isInteractive: true,
+                help: isLocal
+                    ? tr("Local usage only — no sign-in read or online quota requests.", "仅扫描本机对话用量，不读取登录态，不发起在线额度请求。")
+                    : tr("Online quota checks enabled. Switch to Local only to stop all online requests for this service.", "当前允许联网查询额度，切换为「仅本机」可停止该服务的所有在线请求。"),
+                onChange: { binding.wrappedValue = $0 }
+            )
+        }
+    }
+
+    private var localOnlyDestinationsPlaceholder: some View {
+        let width = ServiceRowMetrics.destinationItemWidth * 4 + ServiceRowMetrics.destinationItemGap * 3
+        return HStack(spacing: 6) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(Color.secondary.opacity(0.7))
+            Text(tr("Local stats only · no online quota", "仅本机统计 · 不查额度"))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
+        .frame(width: width, height: 22)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+        )
+    }
+
+    private var onlineOnlyPausedHelp: String? {
+        guard entry.isOnlineOnlyPaused else { return nil }
+        return tr(
+            "This service requires network access and is paused while Local-only mode is turned on.",
+            "该服务需要联网，全局「纯本地模式」开启时已暂停。"
+        )
     }
 
     private var floatingDisabledHelp: String? {
@@ -972,6 +1206,85 @@ private struct ServiceRowView: View {
             Color.clear
                 .frame(width: ServiceRowMetrics.destinationItemWidth, height: 22)
         }
+    }
+}
+
+// MARK: - Service Mode Segmented Control
+
+private struct ServiceModeSegmentedControl: View {
+    let isLocalOnly: Bool
+    let isInteractive: Bool
+    let help: String
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            segment(
+                title: tr("Online", "联网"),
+                systemImage: "globe",
+                selected: !isLocalOnly,
+                selectedFill: Color.primary.opacity(0.10),
+                selectedForeground: Color.primary,
+                action: { onChange(false) }
+            )
+            segment(
+                title: tr("Local", "仅本机"),
+                systemImage: "lock.fill",
+                selected: isLocalOnly,
+                selectedFill: Color.accentColor.opacity(0.16),
+                selectedForeground: Color.accentColor,
+                action: { onChange(true) }
+            )
+        }
+        .padding(2)
+        .fixedSize()
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.primary.opacity(0.055))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .opacity(isInteractive ? 1 : 0.7)
+        .help(help)
+    }
+
+    private func segment(
+        title: String,
+        systemImage: String,
+        selected: Bool,
+        selectedFill: Color,
+        selectedForeground: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 9, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .foregroundStyle(selected ? selectedForeground : Color.secondary)
+            .padding(.horizontal, 5)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .fill(selected ? selectedFill : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .strokeBorder(selected ? selectedForeground.opacity(0.28) : Color.clear, lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isInteractive)
+        .focusEffectDisabled()
+        .pointingHandCursor()
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

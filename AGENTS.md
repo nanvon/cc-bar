@@ -93,6 +93,18 @@ cc-bar 是一个原生 macOS 菜单栏 App，用 Swift / SwiftUI 实现。
 xcodebuild -project ccbar.xcodeproj -scheme ccbar -configuration Debug -destination 'platform=macOS' build
 ```
 
+构建完成后不必打开 Xcode，可直接启动 Debug 版 App：
+
+```bash
+open -n "$(xcodebuild -project ccbar.xcodeproj -scheme ccbar -configuration Debug -destination 'platform=macOS' -showBuildSettings 2>/dev/null | awk -F ' = ' '/ BUILT_PRODUCTS_DIR = / {print $2; exit}')/CCBar.app"
+```
+
+重新启动前先结束旧的 Debug 实例，不要动 `/Applications` 里的正式安装：
+
+```bash
+pkill -f 'DerivedData/.*/Build/Products/Debug/CCBar.app/Contents/MacOS/CCBar' || true
+```
+
 这属于「耗时命令」，按上面协作规则，运行前要先说明原因并征得同意。看到 `** BUILD SUCCEEDED **` 即代表本次改动没有语法/类型错误；不代表功能正确，功能验收仍需按「常用验证方式」走手动验收。
 
 ## 打包分发
