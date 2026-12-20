@@ -93,16 +93,24 @@ cc-bar 是一个原生 macOS 菜单栏 App，用 Swift / SwiftUI 实现。
 xcodebuild -project ccbar.xcodeproj -scheme ccbar -configuration Debug -destination 'platform=macOS' build
 ```
 
-构建完成后不必打开 Xcode，可直接启动 Debug 版 App：
+构建完成后不必打开 Xcode，可直接启动 Debug 版 App。启动 Debug 前先检查正式版 `/Applications/CCBar.app` 是否在运行：用户明确要求「启动 dev / 运行 Debug」时，由 AI 负责先结束正式版再启动 Debug；只要求编译、测试或静态检查时不要动正在运行的正式版；用户手动运行时由人从菜单栏退出正式版。
+
+仅在用户明确要求启动 / 运行 Debug 版时，先结束正式版（只匹配正式版路径，不要误杀 Debug 实例）：
 
 ```bash
-open -n "$(xcodebuild -project ccbar.xcodeproj -scheme ccbar -configuration Debug -destination 'platform=macOS' -showBuildSettings 2>/dev/null | awk -F ' = ' '/ BUILT_PRODUCTS_DIR = / {print $2; exit}')/CCBar.app"
+pkill -f '^/Applications/CCBar\.app/Contents/MacOS/CCBar' || true
 ```
 
-重新启动前先结束旧的 Debug 实例，不要动 `/Applications` 里的正式安装：
+重新启动前先结束旧的 Debug 实例：
 
 ```bash
 pkill -f 'DerivedData/.*/Build/Products/Debug/CCBar.app/Contents/MacOS/CCBar' || true
+```
+
+然后启动最新 Debug 版：
+
+```bash
+open -n "$(xcodebuild -project ccbar.xcodeproj -scheme ccbar -configuration Debug -destination 'platform=macOS' -showBuildSettings 2>/dev/null | awk -F ' = ' '/ BUILT_PRODUCTS_DIR = / {print $2; exit}')/CCBar.app"
 ```
 
 这属于「耗时命令」，按上面协作规则，运行前要先说明原因并征得同意。看到 `** BUILD SUCCEEDED **` 即代表本次改动没有语法/类型错误；不代表功能正确，功能验收仍需按「常用验证方式」走手动验收。
