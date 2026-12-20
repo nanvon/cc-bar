@@ -93,7 +93,7 @@ cc-bar 是一个原生 macOS 菜单栏 App，用 Swift / SwiftUI 实现。
 xcodebuild -project ccbar.xcodeproj -scheme ccbar -configuration Debug -destination 'platform=macOS' build
 ```
 
-构建完成后不必打开 Xcode，可直接启动 Debug 版 App。启动 Debug 前先检查正式版 `/Applications/CCBar.app` 是否在运行：用户明确要求「启动 dev / 运行 Debug」时，由 AI 负责先结束正式版再启动 Debug；只要求编译、测试或静态检查时不要动正在运行的正式版；用户手动运行时由人从菜单栏退出正式版。
+构建完成后不必打开 Xcode，可直接启动 Debug 版 App。启动 Debug 前先检查正式版 `/Applications/CCBar.app` 是否在运行：用户明确要求运行 / 启动 Debug 版时，由 AI 负责先结束正式版再启动 Debug；只要求编译、测试或静态检查时不要动正在运行的正式版；用户手动运行时由人从菜单栏退出正式版。
 
 仅在用户明确要求启动 / 运行 Debug 版时，先结束正式版（只匹配正式版路径，不要误杀 Debug 实例）：
 
