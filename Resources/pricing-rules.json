@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 7,
+  "revision": 8,
   "notes": [
     "价格单位为 USD / 百万 token，一律写成字符串，避免浮点误差。时间为 UTC 的 ISO 8601 时刻。",
     "每次修改都要把 revision 加 1；App 只采纳 revision 更大的远端文件。note 字段只作说明，不参与计价和指纹。",
@@ -90,8 +90,10 @@
       "gemini-3.8-flash": { "input": "0.75", "output": "3.75", "cacheRead": "0.075", "cacheCreation": "0", "note": "3.6 / 3.7 / 3.8 Flash 为促销价，到 2026-12-31；原价见 timedPrices。远端目录不收 Google，只能靠本表。" },
       "gemini-4-argon": { "input": "2", "output": "10", "cacheRead": "0.1", "cacheCreation": "0", "note": "促销价，2026-12-01 起的原价见 timedPrices。" },
       "gemini-4-carbon": { "input": "2", "output": "10", "cacheRead": "0.1", "cacheCreation": "0", "note": "2026-11-10 发布，与 Argon 同价：促销价到 2026-11-30，2026-12-01 起的原价见 timedPrices。仅隐式缓存。" },
+      "gemini-4-helium": { "input": "1.5", "output": "7.5", "cacheRead": "0.075", "cacheCreation": "0", "note": "2026-12-18 GA 发布（Gemini API 官方 ID 为 gemini-helium，本机 Antigravity 日志记为 gemini-4-helium，两边写成重复行）：Standard $1.50 / $7.50、隐式缓存 $0.075（不支持显式缓存）；1M 统一上下文，无分档。来源 https://ai.google.dev/gemini-api/docs/pricing#gemini-helium" },
       "gemini-4-hydrogen": { "input": "1.5", "output": "7.5", "cacheRead": "0.075", "cacheCreation": "0", "note": "2026-11-12 发布，固定价，无促销。仅隐式缓存。" },
       "gemini-4-neon": { "input": "3", "output": "15", "cacheRead": "0.15", "cacheCreation": "0", "note": "2026-11-18 GA 发布（Gemini API changelog）：Standard $3 / $15、隐式缓存 $0.15；1M 上下文，无分档。来源 https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon" },
+      "gemini-helium": { "input": "1.5", "output": "7.5", "cacheRead": "0.075", "cacheCreation": "0", "note": "官方 API ID，与 gemini-4-helium 同价，写成重复行。来源 https://ai.google.dev/gemini-api/docs/pricing#gemini-helium" },
       "glm-5": { "input": "1", "output": "3.2", "cacheRead": "0.2", "cacheCreation": "0", "note": "Z.ai 官方国际 API 价。缓存存储费官方限时免费，不入表。" },
       "glm-5.1": { "input": "1.4", "output": "4.4", "cacheRead": "0.26", "cacheCreation": "0", "note": "Z.ai 官方国际 API 价，与 GLM-5.2 同档。" },
       "glm-5.2": { "input": "1.4", "output": "4.4", "cacheRead": "0.26", "cacheCreation": "0" },
