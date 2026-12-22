@@ -4821,6 +4821,7 @@ final class QuotaParsingTests: XCTestCase {
             "trae-cn/deepseek-v4.1-flash-1017-max",
             "magpie/trae-cn/DeepSeek-V4.1-Flash-1017-max",
             "magpie/workbuddy/deepseek-v4.1-flash",
+            "magpie/workbuddy-ai/deepseek-v4.1-flash-sg",
             "deepseek-v41-flash-1017",
             "cursor/deepseek-v41-flash-1017",
             "opencode/deepseek-v4.1-flash-free",
@@ -4846,6 +4847,8 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(ModelIdentity.parse("composer-2.5-fast").model, "composer-2.5")
         XCTAssertEqual(ModelIdentity.parse("grok-4.7-high-fast").model, "grok-4.7")
         XCTAssertEqual(ModelIdentity.parse("opencode/mimo-v2.5-free").model, "mimo-v2.5-free")
+        XCTAssertEqual(ModelIdentity.parse("magpie/workbuddy-ai/deepseek-v4.1-flash-sg").model,
+                       "deepseek-v4.1-flash")
     }
 
     func testGPT55StandardLongContextProAndFastRates() throws {

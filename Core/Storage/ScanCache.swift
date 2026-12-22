@@ -68,9 +68,12 @@ nonisolated struct CodexTimingState: Sendable, Equatable, Codable {
     /// 已由 `token_usage_record` 结算、等待对应 `token_count` 入账的计时与输出 tokens。
     var pending: RequestTiming?
     var pendingOutputTokens: Int?
+    /// `token_usage_record` 里的 `response_id`，用于按 Magpie 请求记录还原 Codex 分组路由的实际模型。
+    var pendingResponseID: String?
 
     var isEmpty: Bool {
         requestStartMs == nil && firstTokenMs == nil && pending == nil && pendingOutputTokens == nil
+            && pendingResponseID == nil
     }
 }
 

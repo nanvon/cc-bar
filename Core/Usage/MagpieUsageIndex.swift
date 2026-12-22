@@ -3,8 +3,9 @@ import Foundation
 /// Magpie 网关的请求记录（`~/.config/magpie/usage.jsonl`）：按消息 ID 查一次请求实际走的渠道和模型。
 ///
 /// Claude 3p 的对话日志只有模型名，没有渠道；Magpie 改派请求时，日志里还是请求的模型名。
-/// Magpie 把返回给客户端的 `message.id` 记作 `response_id`，据此还原。只读取匹配所需的字段，
-/// 不读取账号、用量与其他内容，也不写入这个文件。
+/// Codex 使用 Magpie 分组路由（`group/<id>`）时日志里也只有分组名。
+/// Magpie 把返回给客户端的 `message.id` / `response_id` 记作 `response_id`，据此还原。
+/// 只读取匹配所需的字段，不读取账号、用量与其他内容，也不写入这个文件。
 nonisolated final class MagpieUsageIndex: @unchecked Sendable {
     /// 一次请求实际走的渠道和模型。
     struct Route: Sendable, Equatable {
@@ -89,12 +90,13 @@ nonisolated final class MagpieUsageIndex: @unchecked Sendable {
         return Snapshot(routes: state.routes, isAvailable: isAvailable, loadedAt: loadedAt)
     }
 
-    /// 只取 Claude 客户端（`claude` / `claude-desktop`）的请求。
+    /// 只取 Claude 客户端（`claude` / `claude-desktop`）与 Codex 的请求。
     static func parse(_ line: String) -> (id: String, route: Route)? {
-        guard line.contains("\"response_id\""), line.contains("\"agent\":\"claude"),
+        guard line.contains("\"response_id\""),
               let data = line.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (root["agent"] as? String)?.hasPrefix("claude") == true,
+              let agent = root["agent"] as? String,
+              agent.hasPrefix("claude") || agent.hasPrefix("codex"),
               let id = root["response_id"] as? String, !id.isEmpty,
               let provider = root["provider"] as? String, !provider.isEmpty,
               let model = root["model"] as? String, !model.isEmpty

@@ -24,6 +24,20 @@ enum CodexJSONLScanner {
         return legacyStorageModel(model)
     }
 
+    /// 查价与存储用的模型标识。分组路由（`group/<id>`）按 Magpie 请求记录的 `response_id`
+    /// 还原实际渠道和模型；没有对应记录时保留分组路由。
+    nonisolated static func resolvedModelIdentity(
+        _ loggedModel: String,
+        responseID: String?,
+        magpie: MagpieUsageIndex.Snapshot
+    ) -> (identity: String, storage: String) {
+        if loggedModel.lowercased().hasPrefix("group/"),
+           let responseID, let route = magpie.routes[responseID] {
+            return (route.identity, route.storageModel)
+        }
+        return (loggedModel, storageModel(loggedModel))
+    }
+
     /// 用于核对已按旧规则保存的 Cursor 模型，不改变旧迁移的归一化语义。
     nonisolated static func legacyStorageModel(_ model: String) -> String {
         guard let slash = model.lastIndex(of: "/") else { return Pricing.normalize(model: model) }
@@ -73,6 +87,7 @@ enum CodexJSONLScanner {
             seenTokenIds: seenTokenIds,
             roots: roots,
             indexedTitles: ConversationTitleIndex.codexTitles(),
+            magpieUsageURL: MagpieUsageIndex.defaultURL(),
             onProgress: onProgress
         )
     }
@@ -87,6 +102,7 @@ enum CodexJSONLScanner {
     /// - Parameter historicalBoundary: 标识迁移用，从零重放到各文件已提交 offset；不定价，
     ///   截断 / 无效记录 / 末尾上下文不符的文件不产出证据；读取失败、根目录不可访问、
     ///   扫描中被移走的文件另计入 `historicalTransientFailureCount`。其返回进度不可用于增量续扫。
+    /// - Parameter magpieUsageURL: Magpie 请求记录，用于还原 Codex 分组路由的实际渠道和模型；nil 时不读取。
     /// - Parameter onProgress: 非 nil 时按批回报一次扫描进度。
     nonisolated static func scan(
         previous: [String: ScanFileState],
@@ -96,8 +112,10 @@ enum CodexJSONLScanner {
         indexedTitles: [String: String],
         minimumMtime: Date? = nil,
         historicalBoundary: [String: ScanFileState]? = nil,
+        magpieUsageURL: URL? = nil,
         onProgress: ScanProgressCallback? = nil
     ) async -> Result {
+        let magpie = MagpieUsageIndex.shared.snapshot(url: magpieUsageURL)
         var filesByID: [String: JSONLFileDescriptor] = [:]
         var failedRootCount = 0
         var readFailures: [LogReadFailure] = []
@@ -167,7 +185,7 @@ enum CodexJSONLScanner {
                         batchResults.append((
                             index,
                             scanSingleFile(file: file, previous: previous, indexedTitles: indexedTitles,
-                                           boundary: historicalBoundary?[stateKey])
+                                           boundary: historicalBoundary?[stateKey], magpie: magpie)
                         ))
                     } else {
                         group.addTask {
@@ -175,7 +193,8 @@ enum CodexJSONLScanner {
                                 file: file,
                                 previous: previous,
                                 indexedTitles: indexedTitles,
-                                boundary: historicalBoundary?[stateKey]
+                                boundary: historicalBoundary?[stateKey],
+                                magpie: magpie
                             ))
                         }
                     }
@@ -301,7 +320,8 @@ enum CodexJSONLScanner {
         file: JSONLFileDescriptor,
         previous: [String: ScanFileState],
         indexedTitles: [String: String],
-        boundary: ScanFileState? = nil
+        boundary: ScanFileState? = nil,
+        magpie: MagpieUsageIndex.Snapshot = MagpieUsageIndex.Snapshot()
     ) -> CodexFileScanResult {
         let url = file.url
         let path = file.path
@@ -495,16 +515,25 @@ enum CodexJSONLScanner {
                     invalidHistoricalRecord = true
                     ts = Date()
                 }
-                let model = currentModel ?? "unknown"
+                let loggedModel = currentModel ?? "unknown"
                 guard let resolvedID = ownSessionID else { continue }
                 if let totalSignature { lastTotalUsageSignature = totalSignature }
                 // 输出 tokens 与 token_usage_record 一致才认定是同一次请求。
                 let entryTiming = timing.pendingOutputTokens == output ? timing.pending : nil
+                let responseID = timing.pendingOutputTokens == nil || timing.pendingOutputTokens == output
+                    ? timing.pendingResponseID : nil
                 timing.pending = nil
                 timing.pendingOutputTokens = nil
+                timing.pendingResponseID = nil
+                let model: (identity: String, storage: String)
+                if boundary == nil {
+                    model = resolvedModelIdentity(loggedModel, responseID: responseID, magpie: magpie)
+                } else {
+                    model = (loggedModel, storageModel(loggedModel))
+                }
                 let cost = boundary == nil ? Pricing.costBreakdown(
                     app: .codex,
-                    model: model,
+                    model: model.identity,
                     speed: currentSpeed,
                     input: billableInput,
                     output: output,
@@ -516,7 +545,7 @@ enum CodexJSONLScanner {
                 let entry = UsageEntry(
                     app: .codex,
                     conversationKey: "codex:\(resolvedID)",
-                    model: storageModel(model),
+                    model: model.storage,
                     speed: currentSpeed,
                     day: UsageDay.startOfDay(for: ts),
                     timestamp: ts,
@@ -768,6 +797,7 @@ enum CodexJSONLScanner {
                     .flatMap({ JSONLTimestamp.parse($0) })
                     .map { $0.timeIntervalSince1970 * 1000 }
             }
+            timing.pendingResponseID = nil
             return true
         }
         if type == "event_msg",
@@ -776,11 +806,18 @@ enum CodexJSONLScanner {
             // 新回合的请求发出时间由随后的用户消息条目给出；中断的请求发出时间作废。
             if kind == "turn_aborted" { timing.requestStartMs = nil }
             timing.firstTokenMs = nil
+            timing.pendingResponseID = nil
             return true
         }
         if type == "token_usage_record" {
             let endMs = (root["timestamp"] as? String).flatMap({ JSONLTimestamp.parse($0) }).map { $0.timeIntervalSince1970 * 1000 }
-            let usage = (root["payload"] as? [String: Any])?["usage"] as? [String: Any]
+            let payload = root["payload"] as? [String: Any]
+            let usage = payload?["usage"] as? [String: Any]
+            if let id = payload?["response_id"] as? String, !id.isEmpty {
+                timing.pendingResponseID = id
+            } else {
+                timing.pendingResponseID = nil
+            }
             if let start = timing.requestStartMs, let first = timing.firstTokenMs, let endMs,
                let output = usage?["output_tokens"] as? Int,
                let measured = RequestTiming(requestStartMs: start, firstTokenMs: first, endMs: endMs) {

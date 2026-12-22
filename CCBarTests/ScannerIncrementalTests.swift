@@ -1234,6 +1234,59 @@ final class ScannerIncrementalTests: XCTestCase {
         XCTAssertEqual(entry.inputTokens, 500)
     }
 
+    /// Codex 分组路由按 Magpie 请求记录的 response_id 还原实际渠道与模型；
+    /// token_usage_record 与 token_count 跨两轮扫描也能续接 response_id，没有记录时保留分组路由。
+    func testCodexGroupRouteResolvesFromMagpieRecord() async throws {
+        let sessions = tempDir.appendingPathComponent("sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let id = "77777777-7777-4777-8777-777777777777"
+        let t0 = 1_792_022_400_000
+        let stamp = { (ms: Int) in ISO8601DateFormatter.ccbarTestFormatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)) }
+        let file = sessions.appendingPathComponent("rollout-2026-10-15T00-00-00-\(id).jsonl")
+        let usage = tempDir.appendingPathComponent("magpie-usage.jsonl")
+        try writeLines([
+            #"{"agent":"codex","provider":"workbuddy-ai","model":"deepseek-v4.1-flash-sg","status":200,"response_id":"resp_group_route"}"#
+        ], to: usage)
+        let usageRecord = #"{"timestamp":"\#(stamp(t0))","type":"token_usage_record","payload":{"response_id":"resp_group_route","model":"group/workbuddy-deepseek","usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":100}}}"#
+        try writeLines([
+            #"{"timestamp":"2026-10-15T00:00:00Z","type":"session_meta","payload":{"id":"\#(id)","cwd":"/tmp/ccbar-fixture"}}"#,
+            #"{"timestamp":"2026-10-15T00:00:00Z","type":"turn_context","payload":{"model":"group/workbuddy-deepseek"}}"#,
+            usageRecord
+        ], to: file)
+
+        let first = await CodexJSONLScanner.scan(
+            previous: [:], roots: [sessions], indexedTitles: [:], magpieUsageURL: usage
+        )
+        XCTAssertTrue(first.entries.isEmpty)
+        XCTAssertEqual(first.newState[id]?.codexTiming?.pendingResponseID, "resp_group_route")
+
+        try appendLines([
+            #"{"timestamp":"\#(stamp(t0 + 1))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":100,"total_tokens":1100},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":100,"total_tokens":1100}}}}"#
+        ], to: file)
+        let second = await CodexJSONLScanner.scan(
+            previous: first.newState, roots: [sessions], indexedTitles: [:], magpieUsageURL: usage
+        )
+        let entry = try XCTUnwrap(second.entries.first)
+        XCTAssertEqual(entry.model, "magpie/workbuddy-ai/deepseek-v4.1-flash-sg")
+        XCTAssertNotNil(entry.costUSD)
+        XCTAssertNil(second.newState[id]?.codexTiming?.pendingResponseID)
+
+        // 没有对应 Magpie 记录时保留分组路由，不猜测模型。
+        let unresolvedID = "88888888-8888-4888-8888-888888888888"
+        let unresolved = sessions.appendingPathComponent("rollout-2026-10-15T00-00-00-\(unresolvedID).jsonl")
+        try writeLines([
+            #"{"timestamp":"2026-10-15T00:00:00Z","type":"session_meta","payload":{"id":"\#(unresolvedID)","cwd":"/tmp/ccbar-fixture"}}"#,
+            #"{"timestamp":"2026-10-15T00:00:00Z","type":"turn_context","payload":{"model":"group/workbuddy-deepseek"}}"#,
+            codexTokenCount(t0, output: 100, total: 1_000)
+        ], to: unresolved)
+        let third = await CodexJSONLScanner.scan(
+            previous: [:], roots: [sessions], indexedTitles: [:], magpieUsageURL: usage
+        )
+        let fallback = try XCTUnwrap(third.entries.first { $0.conversationKey.contains(unresolvedID) })
+        XCTAssertEqual(fallback.model, "group/workbuddy-deepseek")
+        XCTAssertNil(fallback.costUSD)
+    }
+
     func testGenerationTimingThresholdsAndAverages() {
         var timing = GenerationTiming.zero
         timing.add(RequestTiming(firstTokenMs: 1000, generationMs: 2000), outputTokens: 200)

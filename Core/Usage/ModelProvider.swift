@@ -56,8 +56,8 @@ nonisolated struct ModelIdentity: Sendable, Equatable {
         return candidates
     }
 
-    /// 渠道附加在型号名末尾、不改变官方价的标记：免费渠道和推理档位。
-    static let variantTags = ["-free", "-low", "-medium", "-high", "-xhigh", "-max"]
+    /// 渠道附加在型号名末尾、不改变官方价的标记：免费渠道、地区标记和推理档位。
+    static let variantTags = ["-free", "-low", "-medium", "-high", "-xhigh", "-max", "-sg"]
     /// 渠道自己的 4 位版本号，如 `trae-cn/deepseek-v4.1-flash-1017`。
     private static let buildTagPattern = #"-\d{4}$"#
 

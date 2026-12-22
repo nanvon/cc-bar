@@ -1194,6 +1194,7 @@ final class UsageService {
                 roots: codexRoots,
                 indexedTitles: [:],
                 minimumMtime: dateFrom,
+                magpieUsageURL: magpieUsageURL,
                 onProgress: progress
             )
         }
@@ -1597,6 +1598,7 @@ final class UsageService {
                     seenTokenIds: [],
                     roots: codexRoots,
                     indexedTitles: codexTitles(),
+                    magpieUsageURL: magpieUsageURL,
                     onProgress: progress
                 )
             }
@@ -2092,6 +2094,7 @@ final class UsageService {
                 knownIDs: codexKnown,
                 roots: codexRoots,
                 indexedTitles: codexTitles(),
+                magpieUsageURL: magpieUsageURL,
                 onProgress: progress
             )
         }
@@ -2442,6 +2445,7 @@ final class UsageService {
                 knownIDs: codexKnown,
                 roots: codexRoots,
                 indexedTitles: codexTitles(),
+                magpieUsageURL: magpieUsageURL,
                 onProgress: progress
             )
         }
