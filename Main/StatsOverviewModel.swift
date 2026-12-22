@@ -38,6 +38,9 @@ struct StatsOverviewInput: Equatable {
     var conversationRevision: UInt64 = 0
     /// 排行口径（设置项）：构成、模型明细的排序与占比，高消耗对话的排序与金额条。
     var rankMetric: StatsRankMetric = .cost
+    /// Magpie 分组路由（`group/<id>`）到渠道的映射，来自 `MagpieGroupIndex`；
+    /// 也作为缓存键的一部分，分组记录变化时重新推导。
+    var groupProviders: [String: ModelProvider] = [:]
 }
 
 // MARK: - Model
@@ -172,7 +175,9 @@ struct StatsOverviewModel {
             if let cached = providerByModel[providerKey] {
                 provider = cached
             } else {
-                provider = ModelProvider.resolve(app: bucket.app, model: bucket.model)
+                provider = ModelProvider.resolve(
+                    app: bucket.app, model: bucket.model, groupProviders: input.groupProviders
+                )
                 providerByModel[providerKey] = provider
             }
             groupsByProvider[provider, default: ProviderGroup(provider: provider)].add(bucket)
@@ -205,7 +210,10 @@ struct StatsOverviewModel {
         let composition: [CompositionDimension: [CompositionRow]] = [
             .service: CompositionBuilder.serviceRows(apps: serviceApps, totals: totalsByApp, speed: speedByApp, metric: metric),
             .provider: CompositionBuilder.providerRows(providerGroups, metric: metric, preferredApps: input.visibleApps),
-            .model: CompositionBuilder.modelRows(modelsByApp, metric: metric, preferredApps: input.visibleApps),
+            .model: CompositionBuilder.modelRows(
+                modelsByApp, metric: metric, preferredApps: input.visibleApps,
+                groupProviders: input.groupProviders
+            ),
             .project: CompositionBuilder.projectRows(
                 conversationOverview.projects,
                 unattributed: unattributed,
@@ -425,7 +433,8 @@ enum CompositionBuilder {
     static func modelRows(
         _ modelsByApp: [UsageApp: [String: (totals: UsageTotals, speed: UsageSpeedBreakdown)]],
         metric: StatsRankMetric = .cost,
-        preferredApps: [UsageApp] = UsageApp.allCases
+        preferredApps: [UsageApp] = UsageApp.allCases,
+        groupProviders: [String: ModelProvider] = [:]
     ) -> [CompositionRow] {
         struct Merged {
             var totals = UsageTotals.zero
@@ -442,7 +451,9 @@ enum CompositionBuilder {
                 value.totals.add(item.totals)
                 value.speed.merge(item.speed)
                 value.apps.insert(app)
-                value.providers.insert(ModelProvider.resolve(app: app, model: model))
+                value.providers.insert(ModelProvider.resolve(
+                    app: app, model: model, groupProviders: groupProviders
+                ))
                 value.sources.append(ProviderModelRow(model: model, app: app, totals: item.totals, speed: item.speed))
                 merged[identity] = value
             }

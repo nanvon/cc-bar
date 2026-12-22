@@ -102,3 +102,67 @@ nonisolated final class MagpieUsageIndex: @unchecked Sendable {
         return (id, Route(provider: provider, model: model))
     }
 }
+
+/// Magpie 的分组路由记录（`~/.config/magpie/group-history.json`）：`group/<id>` 是用户自定义的
+/// 聚合路由，成员模型标识（如 `workbuddy-ai/deepseek-v4.1-flash`）带各自渠道。
+/// 统计页「渠道」维度据此把分组路由归到成员所属渠道；成员跨渠道或无法判断时不映射，归「其他」。
+nonisolated final class MagpieGroupIndex: @unchecked Sendable {
+    static let shared = MagpieGroupIndex()
+
+    private struct FileState {
+        var modificationDate: Date?
+        var size: UInt64?
+        var providers: [String: ModelProvider] = [:]
+    }
+
+    private let lock = NSLock()
+    private var files: [String: FileState] = [:]
+
+    static func defaultURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/magpie/group-history.json")
+    }
+
+    /// 读取分组 → 渠道映射；文件没变化时复用上次结果。读不出时沿用已有映射。
+    func providers(url: URL?) -> [String: ModelProvider] {
+        guard let url else { return [:] }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var state = files[url.path] ?? FileState()
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modificationDate = attributes[.modificationDate] as? Date,
+              let size = (attributes[.size] as? NSNumber)?.uint64Value else {
+            return state.providers
+        }
+        if state.modificationDate == modificationDate && state.size == size {
+            return state.providers
+        }
+        state.modificationDate = modificationDate
+        state.size = size
+        if let data = try? Data(contentsOf: url),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let groups = root["groups"] as? [String: Any] {
+            state.providers = Self.parse(groups)
+        }
+        files[url.path] = state
+        return state.providers
+    }
+
+    /// 每个分组取最后一条历史记录的成员；成员全部归同一非「其他」渠道时才映射。
+    private static func parse(_ groups: [String: Any]) -> [String: ModelProvider] {
+        var result: [String: ModelProvider] = [:]
+        for (id, value) in groups {
+            guard let history = value as? [[String: Any]],
+                  let latest = history.last?["group"] as? [String: Any],
+                  let members = latest["members"] as? [String],
+                  !members.isEmpty
+            else { continue }
+            let providers = Set(members.map { ModelProvider.resolve(app: .dsh, model: $0) })
+            if providers.count == 1, let provider = providers.first, provider != .other {
+                result[id.lowercased()] = provider
+            }
+        }
+        return result
+    }
+}

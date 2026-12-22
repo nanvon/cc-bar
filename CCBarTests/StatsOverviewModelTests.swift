@@ -199,6 +199,46 @@ final class StatsOverviewModelTests: XCTestCase {
         XCTAssertEqual(ModelProvider.resolve(app: .dsh, model: "trae-cn/glm-5.3-flashx-max"), .trae)
     }
 
+    func testWorkBuddyAndGroupRoutesResolveByChannel() {
+        XCTAssertEqual(ModelProvider.resolve(app: .codex, model: "workbuddy-ai/deepseek-v4.1-flash"), .workBuddy)
+        XCTAssertEqual(
+            ModelProvider.resolve(app: .claude, model: "magpie/workbuddy-ai/deepseek-v4.1-flash-sg"),
+            .workBuddy
+        )
+        XCTAssertEqual(ModelProvider.resolve(app: .dsh, model: "workbuddy-ai/deepseek-v4.1-flash"), .workBuddy)
+        let groups = ["workbuddy-deepseek": ModelProvider.workBuddy]
+        XCTAssertEqual(
+            ModelProvider.resolve(app: .codex, model: "group/workbuddy-deepseek", groupProviders: groups),
+            .workBuddy
+        )
+        XCTAssertEqual(ModelProvider.resolve(app: .codex, model: "group/unknown", groupProviders: groups), .other)
+        XCTAssertEqual(ModelProvider.resolve(app: .codex, model: "gpt-5.5"), .openAI)
+        XCTAssertEqual(ModelProvider.resolve(app: .claude, model: "claude-opus-5-5"), .anthropic)
+    }
+
+    func testMagpieGroupIndexMapsMembersToSingleChannel() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("magpie-group-history-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let json = """
+        {
+          "groups": {
+            "workbuddy-deepseek": [
+              {"v": 1, "group": {"id": "workbuddy-deepseek", "members": ["workbuddy-ai/deepseek-v4.1-flash"]}},
+              {"v": 2, "group": {"id": "workbuddy-deepseek", "members": ["workbuddy-ai/deepseek-v4.1-flash", "workbuddy/deepseek-v4.1-flash"]}}
+            ],
+            "mixed": [
+              {"v": 1, "group": {"id": "mixed", "members": ["workbuddy/deepseek-v4.1-flash", "trae-cn/kimi-k3.1-pro-max"]}}
+            ]
+          }
+        }
+        """
+        try Data(json.utf8).write(to: url)
+        let index = MagpieGroupIndex()
+        XCTAssertEqual(index.providers(url: url), ["workbuddy-deepseek": .workBuddy])
+        XCTAssertEqual(index.providers(url: nil), [:])
+    }
+
     func testProviderGroupsByChannel() {
         XCTAssertEqual(ModelProvider.resolve(app: .dsh, model: "trae/glm-5.3-max"), .trae)
         XCTAssertEqual(ModelProvider.resolve(app: .opencode, model: "opencode-go/deepseek-v4-flash"), .openCode)

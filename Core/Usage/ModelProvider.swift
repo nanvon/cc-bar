@@ -149,7 +149,7 @@ nonisolated enum ModelProvider: String, Sendable, CaseIterable {
     case commandCode
     /// Trae 渠道（`trae/*`、`trae-cn/*`）。渠道自有模型仍按官方型号查价，这里只作分组展示。
     case trae
-    /// WorkBuddy 渠道（`workbuddy/*`）。
+    /// WorkBuddy 渠道（`workbuddy/*`、`workbuddy-ai/*`）。
     case workBuddy
     /// Cursor 渠道（`cursor/*`）与 Cursor 远端计量。
     case cursor
@@ -158,11 +158,16 @@ nonisolated enum ModelProvider: String, Sendable, CaseIterable {
     /// 推导渠道。
     ///
     /// 顺序：按 Agent 整体归属（Antigravity → Google、Cursor → Cursor）→ 去掉 Magpie 网关段
-    /// → 前缀匹配 → 模型名关键词匹配 → 按 app 兜底 → 其他。
-    /// - 前缀（Pi / OpenCode 日志保留 `provider/model` 形态）
+    /// → Magpie 分组路由按 `groupProviders` 归组 → 前缀匹配 → 模型名关键词匹配 → 按 app 兜底 → 其他。
+    /// - 前缀（Pi / OpenCode / Codex / DSH 日志保留 `provider/model` 形态）
     /// - 关键词（裸模型，以及未能验证渠道的旧 Codex / Claude 历史）
-    /// - app 兜底：codex → OpenAI、claude → Anthropic（两者日志模型几乎固定厂商）
-    static func resolve(app: UsageApp, model: String) -> ModelProvider {
+    /// - app 兜底：codex → OpenAI、claude → Anthropic（两者日志模型几乎固定厂商）；
+    ///   带未识别渠道段的不兜底，归其他，避免未知渠道误算进 OpenAI / Anthropic
+    static func resolve(
+        app: UsageApp,
+        model: String,
+        groupProviders: [String: ModelProvider] = [:]
+    ) -> ModelProvider {
         switch app {
         case .antigravity: return .google
         case .cursor: return .cursor
@@ -174,6 +179,13 @@ nonisolated enum ModelProvider: String, Sendable, CaseIterable {
         // 去掉网关段后按渠道归类。
         if let gateway = gatewayPrefixes.first(where: { m.hasPrefix($0) }) {
             m.removeFirst(gateway.count)
+        }
+
+        // Magpie 的分组路由（`group/<id>`）是用户自定义聚合，按组内成员的实际渠道归类；
+        // 映射来自 `~/.config/magpie/group-history.json`，没有记录时归其他。
+        if m.hasPrefix("group/") {
+            let id = String(m.dropFirst("group/".count))
+            if let provider = groupProviders[id] { return provider }
         }
 
         let prefixes: [(String, ModelProvider)] = [
@@ -190,6 +202,7 @@ nonisolated enum ModelProvider: String, Sendable, CaseIterable {
             ("command-code/", .commandCode),
             ("trae-cn/", .trae),
             ("trae/", .trae),
+            ("workbuddy-ai/", .workBuddy),
             ("workbuddy/", .workBuddy),
             ("cursor/", .cursor)
         ]
@@ -216,8 +229,8 @@ nonisolated enum ModelProvider: String, Sendable, CaseIterable {
         if m.hasPrefix("deepseek-") { return .deepseek }
 
         switch app {
-        case .codex: return .openAI
-        // 带渠道段却没有匹配到的（如 Claude 3p 渠道未知的 `3p/...`）不算 Anthropic。
+        // 带渠道段却没有匹配到的（如 Magpie 分组路由、Claude 3p 渠道未知的 `3p/...`）不按厂商兜底。
+        case .codex: return m.contains("/") ? .other : .openAI
         case .claude: return m.contains("/") ? .other : .anthropic
         case .pi, .opencode, .dsh, .antigravity, .cursor: return .other
         }
