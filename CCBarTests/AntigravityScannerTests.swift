@@ -102,14 +102,17 @@ final class AntigravityScannerTests: XCTestCase {
         sqlite3_finalize(stmt)
     }
 
-    /// 生成行：根字段 1 为调用消息，4 用量、9.4 时间、17 重试、19 模型名、20 键值属性。
+    /// 生成行：根字段 1 为调用消息，3 模型编号、4 用量、9.4 时间、17 重试、19 模型名、20 键值属性、21 展示名。
     private func insertGeneration(
-        _ db: OpaquePointer, idx: Int64, model: String? = nil, usage: [UInt8],
+        _ db: OpaquePointer, idx: Int64, model: String? = nil, modelID: UInt64? = nil,
+        displayName: String? = nil, usage: [UInt8],
         time: UInt64? = nil, retries: [[UInt8]] = [], attributes: [String: String] = [:],
         streamingDuration: [UInt8]? = nil
     ) {
         var chat: [UInt8] = []
+        if let modelID { chat += PB.int(3, modelID) }
         if let model { chat += PB.text(19, model) }
+        if let displayName { chat += PB.text(21, displayName) }
         chat += PB.bytes(4, usage)
         if let streamingDuration { chat += PB.bytes(12, streamingDuration) }
         if let time { chat += PB.bytes(9, PB.timestamp(4, time)) }
@@ -459,6 +462,80 @@ final class AntigravityScannerTests: XCTestCase {
                 name: nil, modelID: modelID, placeholder: nil, displayName: nil
             ), "MODEL_PLACEHOLDER_M\(modelID - 1000) 应为 nil")
         }
+    }
+
+    func testDynamicWorkerPrefersDisplayNameAndNormalizesHelium() {
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: "gemini-flash-worker-agy", modelID: 1669,
+            placeholder: "MODEL_PLACEHOLDER_M669", displayName: "Gemini Helium (Orchestrator)"
+        ), "gemini-4-helium")
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: "gemini-flash-worker-agy", modelID: 1669,
+            placeholder: "MODEL_PLACEHOLDER_M669", displayName: "Gemini 4 Hydrogen (Orchestrator)"
+        ), "gemini-4-hydrogen")
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: nil, modelID: 1669,
+            placeholder: "MODEL_PLACEHOLDER_M669", displayName: "Gemini Helium (Orchestrator)"
+        ), "gemini-4-helium")
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: nil, modelID: nil,
+            placeholder: "MODEL_PLACEHOLDER_M669", displayName: "Gemini Helium (Orchestrator)"
+        ), "gemini-4-helium")
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: "MODEL_PLACEHOLDER_M669", modelID: nil,
+            placeholder: nil, displayName: "Gemini Helium (Orchestrator)"
+        ), "gemini-4-helium")
+        // 缺失或通用 displayName 时回退静态默认映射（Hydrogen）。
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: "gemini-flash-worker-agy", modelID: 1669,
+            placeholder: "MODEL_PLACEHOLDER_M669", displayName: nil
+        ), "gemini-4-hydrogen")
+        XCTAssertEqual(AntigravityScanner.resolveModel(
+            name: "gemini-flash-worker-agy", modelID: 1669,
+            placeholder: "MODEL_PLACEHOLDER_M669", displayName: "gemini-internal-model"
+        ), "gemini-4-hydrogen")
+        // 统一命名为 gemini-4-helium。
+        XCTAssertEqual(AntigravityScanner.concreteModel("gemini-helium"), "gemini-4-helium")
+        XCTAssertEqual(AntigravityScanner.concreteModel("Gemini Helium (High)"), "gemini-4-helium")
+    }
+
+    func testDynamicWorkerDisplayNameFromGenerationMetadata() throws {
+        let app = root("antigravity-acp")
+        let heliumDB = try createDatabase(root: app, id: "conv-helium")
+        insertGeneration(
+            heliumDB, idx: 0, model: "gemini-pro-orchestrator-neon", modelID: 1537,
+            displayName: "Orchestrator (Neon)",
+            usage: PB.usage(input: 1000, output: 100, responseID: "h-r1"),
+            time: baseTime, attributes: ["model_enum": "MODEL_PLACEHOLDER_M537"]
+        )
+        insertGeneration(
+            heliumDB, idx: 1, model: "gemini-flash-worker-agy", modelID: 1669,
+            displayName: "Gemini Helium (Orchestrator)",
+            usage: PB.usage(input: 2000, output: 200, responseID: "h-r2"),
+            time: baseTime + 1, attributes: ["model_enum": "MODEL_PLACEHOLDER_M669"]
+        )
+        sqlite3_close(heliumDB)
+
+        let hydrogenDB = try createDatabase(root: app, id: "conv-hydrogen")
+        insertGeneration(
+            hydrogenDB, idx: 0, model: "gemini-pro-orchestrator-neon", modelID: 1537,
+            displayName: "Orchestrator (Neon)",
+            usage: PB.usage(input: 1000, output: 100, responseID: "y-r1"),
+            time: baseTime, attributes: ["model_enum": "MODEL_PLACEHOLDER_M537"]
+        )
+        insertGeneration(
+            hydrogenDB, idx: 1, model: "gemini-flash-worker-agy", modelID: 1669,
+            displayName: "Gemini 4 Hydrogen (Orchestrator)",
+            usage: PB.usage(input: 2000, output: 200, responseID: "y-r2"),
+            time: baseTime + 1, attributes: ["model_enum": "MODEL_PLACEHOLDER_M669"]
+        )
+        sqlite3_close(hydrogenDB)
+
+        let result = AntigravityScanner.scan(previous: nil, roots: [app])
+        let byConv = Dictionary(grouping: result.entries, by: \.conversationKey)
+        XCTAssertEqual(byConv["antigravity:conv-helium"]?.map(\.model), ["gemini-4-neon", "gemini-4-helium"])
+        XCTAssertEqual(byConv["antigravity:conv-hydrogen"]?.map(\.model), ["gemini-4-neon", "gemini-4-hydrogen"])
+        XCTAssertTrue(result.entries.allSatisfy { $0.costUSD != nil })
     }
 
     func testUnresolvedModelDoesNotInheritPreviousModel() throws {

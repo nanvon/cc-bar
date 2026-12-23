@@ -478,6 +478,7 @@ nonisolated struct UsageMessageLedgerPayload: Sendable, Codable, Equatable {
 /// v6（Codex）：分组路由 `group/<id>` 按 Magpie 请求记录的 `response_id` 还原实际渠道与模型；重建一次修正现存日志的归属与定价。
 /// v4（Antigravity）：剥离 `-control` 后缀，映射编排器/worker 字符串别名与 M669，重建一次补齐缺价模型。
 /// v5（Antigravity）：周期桶归集纳入 `gemini-4-carbon`（展示按周期/快照动态区分独立池与共享池），重建一次补齐现存周期桶。
+/// v6（Antigravity）：动态 worker（`gemini-flash-worker-agy` / M669）优先按 `displayName` 解析底层模型并统一 `gemini-helium` → `gemini-4-helium`，重建一次修正 Helium 上线后的历史归类。
 nonisolated enum UsageStatsRules {
     static let versions: [UsageApp: Int] = [
         .claude: 4,
@@ -485,7 +486,7 @@ nonisolated enum UsageStatsRules {
         .pi: 3,
         .opencode: 2,
         .dsh: 2,
-        .antigravity: 5,
+        .antigravity: 6,
     ]
 }
 

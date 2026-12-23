@@ -614,21 +614,52 @@ nonisolated enum AntigravityScanner {
 
     // MARK: - 模型名
 
-    /// 解析顺序：日志里的具体模型名 → 模型编号 → 占位编号 → 展示名 → 通用名兜底。
+    /// 解析顺序：动态 worker（`gemini-flash-worker-agy` / M669）优先按展示名解析底层模型，
+    /// 再回退日志里的具体模型名 → 模型编号 → 占位编号 → 展示名 → 通用名兜底。
     /// 2.0 App 只写占位编号和 `gemini-pro-default` 这类通用名，要靠编号映射；
     /// 编号映射可能随 Antigravity 版本变化，所以具体模型名优先。
+    /// 动态 worker 的内部名和占位编号在服务端切换默认执行器时保持不变，需以 `displayName` 为准，
+    /// 缺失 `displayName` 时再回退静态默认映射（`gemini-4-hydrogen`）。
     static func resolveModel(
         name: String?,
         modelID: UInt64?,
         placeholder: String?,
         displayName: String?
     ) -> String? {
+        if isDynamicWorker(name: name, modelID: modelID, placeholder: placeholder),
+           let displayName, let model = concreteModel(displayName) {
+            return model
+        }
         if let name, let model = concreteModel(name) { return model }
         if let modelID, modelID != 0, let model = model(forID: modelID) { return model }
         if let placeholder, let model = placeholderModel(placeholder) { return model }
         if let displayName, let model = concreteModel(displayName) { return model }
         if let name, name.lowercased().hasPrefix("gemini-pro") { return "gemini-3.1-pro" }
         return nil
+    }
+
+    private static func isDynamicWorker(
+        name: String?,
+        modelID: UInt64?,
+        placeholder: String?
+    ) -> Bool {
+        if let name {
+            let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if dynamicWorkerNames.contains(normalized) { return true }
+            if let number = placeholderNumber(normalized),
+               dynamicWorkerPlaceholderNumbers.contains(number) {
+                return true
+            }
+        }
+        if let modelID, modelID >= 1000,
+           dynamicWorkerPlaceholderNumbers.contains(Int(clamping: modelID - 1000)) {
+            return true
+        }
+        if let placeholder, let number = placeholderNumber(placeholder),
+           dynamicWorkerPlaceholderNumbers.contains(number) {
+            return true
+        }
+        return false
     }
 
     /// 该行是否明确带了模型信息（哪怕认不出来）。用来区分“模型缺失的续行可继承上一条模型”
@@ -685,17 +716,26 @@ nonisolated enum AntigravityScanner {
     }
 
     static func placeholderModel(_ raw: String) -> String? {
-        let lower = raw.lowercased()
-        guard lower.hasPrefix("model_placeholder_m"),
-              let number = Int(lower.dropFirst("model_placeholder_m".count)) else { return nil }
+        guard let number = placeholderNumber(raw) else { return nil }
         return placeholderModels[number]
+    }
+
+    private static func placeholderNumber(_ raw: String) -> Int? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.hasPrefix("model_placeholder_m") else { return nil }
+        return Int(lower.dropFirst("model_placeholder_m".count))
     }
 
     private static let genericNames: Set<String> = ["gemini-internal-model"]
 
+    /// 底层执行模型会随 Antigravity 服务端切换，但复用同一内部名 / 占位编号的 worker。
+    private static let dynamicWorkerNames: Set<String> = ["gemini-flash-worker-agy"]
+    private static let dynamicWorkerPlaceholderNumbers: Set<Int> = [669]
+
     private static let aliases: [String: String] = [
         "gemini-3-flash": "gemini-3-flash-preview",
         "gemini-3.1-pro-preview": "gemini-3.1-pro",
+        "gemini-helium": "gemini-4-helium",
         "model_openai_gpt_oss_120b_medium": "gpt-oss-120b",
         "gemini-pro-orchestrator": "gemini-4-carbon",
         "gemini-pro-orchestrator-argon": "gemini-4-argon",
@@ -755,7 +795,7 @@ nonisolated enum AntigravityScanner {
         667: "gemini-4-carbon", // Monitor models.ts / antigravity-mobile / antigravity-pulse：Orchestrator (Carbon)
         681: "gemini-4-argon", // Monitor models.ts / antigravity-mobile / antigravity-pulse：Orchestrator (Argon)
         537: "gemini-4-neon", // Monitor 1.17.2 / ceshine parser.py：Orchestrator (Neon)
-        669: "gemini-4-hydrogen", // cc-switch native_models.rs：gemini-flash-worker-agy → Hydrogen
+        669: "gemini-4-hydrogen", // 动态 worker（缺失 displayName 时的默认回退，2026-12-18 前为 Hydrogen）
 
         // 以下编号不映射，resolveModel 返回 nil（记 unknown、不查价）：
         // - 464：仅 ceshine 记为 Hydrogen XHigh，gproxy 未列，单源
