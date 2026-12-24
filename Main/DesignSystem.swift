@@ -137,14 +137,8 @@ func statusColor(remainingPercent: Double?, tint: Color) -> Color {
     guard let value = remainingPercent else { return .secondary }
     if value <= 0 { return quotaEmptyColor }
     if value < 20 { return quotaLowColor }
-    return quotaNormalColor
+    return .secondary
 }
-
-// normal 档统一用石墨灰(中性灰),不随服务识别色变化。
-private let quotaNormalColor = adaptiveColor(
-    light: (red: 108, green: 108, blue: 112), // #6C6C70
-    dark: (red: 152, green: 152, blue: 157)   // #98989D
-)
 
 private let quotaLowColor = adaptiveColor(
     light: (red: 199, green: 83, blue: 0),    // #C75300
@@ -156,7 +150,10 @@ private let quotaEmptyColor = adaptiveColor(
     dark: (red: 255, green: 122, blue: 144)   // #FF7A90
 )
 
-/// 按浅 / 深色外观切换的固定色值（0~255）。状态色与统计页色阶共用。
+/// 按浅 / 深色外观切换的固定色值（0~255）。状态色 low / empty 档与统计页色阶共用。
+///
+/// 正常档额度色不要用这里的固定 RGB：Popover 玻璃背景透出深色壁纸呈中灰时，固定灰（且 `calibratedRed`
+/// 转 sRGB 后偏亮）易与背景亮度接近而看不清，统一用系统语义色 `.secondary`（vibrant 外观下解析为深/浅文字色）。
 func adaptiveColor(
     light: (red: CGFloat, green: CGFloat, blue: CGFloat),
     dark: (red: CGFloat, green: CGFloat, blue: CGFloat)
