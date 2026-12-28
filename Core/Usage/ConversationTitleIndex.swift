@@ -130,6 +130,15 @@ nonisolated enum ConversationTitleIndex {
         return nil
     }
 
+    /// 兜底标题用的首条用户输入：排除客户端切换模型供应商时注入的上下文交接文本与中断标记，
+    /// 让扫描器继续找后面的真实用户提问。
+    static func fallbackUserTitle(from value: Any?) -> String? {
+        guard let title = userMessage(from: value) else { return nil }
+        if title.hasPrefix("Context handoff (full_thread_summary):") { return nil }
+        if title.hasPrefix("[Request interrupted by user") { return nil }
+        return title
+    }
+
     static func clean(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let collapsed = removingInjectedBlocks(raw)

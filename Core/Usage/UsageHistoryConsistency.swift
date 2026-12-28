@@ -481,7 +481,8 @@ nonisolated struct UsageMessageLedgerPayload: Sendable, Codable, Equatable {
 /// v6（Antigravity）：动态 worker（`gemini-flash-worker-agy` / M669）优先按 `displayName` 解析底层模型并统一 `gemini-helium` → `gemini-4-helium`，重建一次修正 Helium 上线后的历史归类。
 nonisolated enum UsageStatsRules {
     static let versions: [UsageApp: Int] = [
-        .claude: 4,
+        // v5: 会话标题读取 JSONL 内 custom-title / ai-title，兜底跳过上下文交接文本。
+        .claude: 5,
         .codex: 6,
         .pi: 3,
         .opencode: 2,

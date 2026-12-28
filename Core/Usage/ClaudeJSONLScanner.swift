@@ -74,6 +74,10 @@ enum ClaudeJSONLScanner {
             ? [LogReadFailure(path: root.path, reason: .directoryUnavailable)]
             : []
         var seeds: [String: ConversationSeed] = [:]
+        // 本轮从各文件读到的标题来源（按 sessionId 汇总），供末尾统一按优先级选标题。
+        var roundCustomTitles: [String: String] = [:]
+        var roundAITitles: [String: String] = [:]
+        var roundFallbackTitles: [String: String] = [:]
         var projectCandidates: [String: [ProjectCandidate]] = [:]
         // 跨文件全局去重：同一 message.id 在 sidechain / subagent 文件中会反复出现。
         var seen = SeenIDSet(seenMessageIds, known: knownIDs)
@@ -100,8 +104,23 @@ enum ClaudeJSONLScanner {
             let size = file.size
 
             var state = previous[path] ?? ScanFileState(mtime: 0, offset: 0)
+            // 旧版本缓存缺 JSONL 标题字段，或兜底标题仍是交接文本 / 中断标记时，
+            // 未变化的文件也从 0 补扫一次标题元数据（已入账消息由 seen 去重，不会重复计费）。
+            let needsTitleBackfill = state.claudeCustomTitle == nil || state.claudeAITitle == nil
+                || (state.fallbackTitle.map { !isValidFallbackTitle($0) } ?? false)
             // mtime 没变 & size 没变 → 跳过
-            if state.mtime == mtime, state.offset == size {
+            if state.mtime == mtime, state.offset == size, !needsTitleBackfill {
+                if let id = state.conversationID {
+                    if let title = state.claudeCustomTitle, !title.isEmpty {
+                        roundCustomTitles[id] = roundCustomTitles[id] ?? title
+                    }
+                    if let title = state.claudeAITitle, !title.isEmpty {
+                        roundAITitles[id] = roundAITitles[id] ?? title
+                    }
+                    if let title = state.fallbackTitle, isValidFallbackTitle(title) {
+                        roundFallbackTitles[id] = roundFallbackTitles[id] ?? title
+                    }
+                }
                 newState[path] = state
                 if let id = state.conversationID {
                     let key = "claude:\(id)"
@@ -139,20 +158,27 @@ enum ClaudeJSONLScanner {
                 continue
             }
             // 文件被截断：offset 回到 0 重扫（此时仍由全局 seen 兜底防重复计费）
-            if state.offset > size {
+            if state.offset > size || needsTitleBackfill {
                 state.offset = 0
             }
 
             // 本批次内按 id 收集 candidate，最后挑 stop_reason != nil 的；最终再与全局 seen 比对。
             var candidates: [String: ParsedAssistant] = [:]
             var fallbackTitles: [String: String] = [:]
+            var customTitles: [String: String] = [:]
+            var aiTitles: [String: String] = [:]
             var fileConversationID = state.conversationID
             var fileCwd = state.conversationCwd ?? ""
             var fileGitBranch = state.conversationGitBranch
             var fileIsSidechain = state.conversationIsSidechain
-            var fileFallbackTitle = state.fallbackTitle
+            var fileFallbackTitle = state.fallbackTitle.flatMap { isValidFallbackTitle($0) ? $0 : nil }
+            if let id = state.conversationID {
+                if let title = state.claudeCustomTitle, !title.isEmpty { customTitles[id] = title }
+                if let title = state.claudeAITitle, !title.isEmpty { aiTitles[id] = title }
+            }
             if let fileConversationID, let fileFallbackTitle {
                 fallbackTitles[fileConversationID] = fileFallbackTitle
+                roundFallbackTitles[fileConversationID] = roundFallbackTitles[fileConversationID] ?? fileFallbackTitle
             }
             var timingTracker = TimingTracker(lastInputMs: state.claudeLastInputMs)
             // 每条 assistant 消息第一行的起始字节位置，用于把读取位置退回到末尾未结束的消息。
@@ -176,7 +202,17 @@ enum ClaudeJSONLScanner {
                     }
                     if let title = parseUserTitle(root) {
                         fallbackTitles[title.sessionID] = fallbackTitles[title.sessionID] ?? title.title
+                        roundFallbackTitles[title.sessionID] = roundFallbackTitles[title.sessionID] ?? title.title
                         if fileFallbackTitle == nil { fileFallbackTitle = title.title }
+                    }
+                    if let typed = parseTypedTitle(root, fallbackSessionID: fileConversationID) {
+                        if typed.isCustom {
+                            customTitles[typed.sessionID] = typed.title
+                            roundCustomTitles[typed.sessionID] = typed.title
+                        } else {
+                            aiTitles[typed.sessionID] = typed.title
+                            roundAITitles[typed.sessionID] = typed.title
+                        }
                     }
                     guard let parsed = parseAssistant(root) else { continue }
                     fileConversationID = parsed.sessionID
@@ -362,6 +398,8 @@ enum ClaudeJSONLScanner {
             state.conversationGitBranch = fileGitBranch
             state.conversationIsSidechain = fileIsSidechain
             state.fallbackTitle = fileFallbackTitle
+            state.claudeCustomTitle = fileConversationID.flatMap { customTitles[$0] } ?? customTitles.values.first ?? ""
+            state.claudeAITitle = fileConversationID.flatMap { aiTitles[$0] } ?? aiTitles.values.first ?? ""
             state.claudeLastInputMs = timingTracker.lastInputMs
             // 桌面端续接对话会把上一段的历史复制进新文件，且改写成新文件的 sessionId（分叉保留原
             // sessionId，不会走到这里）。复制来的消息已经计在上一段名下，据此记下续接关系。
@@ -394,20 +432,27 @@ enum ClaudeJSONLScanner {
                 historyPath: conversationIndex.projects[seed.id],
                 candidates: candidates
             )
-            // 标题优先用桌面端起的标题，其次 history.jsonl，最后是首条用户消息摘要。
-            // 会话目录跟日志在同一个项目目录下；对话日志可能分布在多个项目目录（移动过文件夹），逐个找。
+            // 标题优先级：custom-title.json → JSONL 内 custom-title → history.jsonl → JSONL 内 ai-title
+            // → 首条真实用户消息（跳过交接文本）。会话目录跟日志在同一个项目目录下；对话日志可能分布在
+            // 多个项目目录（移动过文件夹），逐个找。
             var containers = [projectContainerName(root: root, file: URL(fileURLWithPath: seed.sourcePath))]
             for candidate in candidates where !containers.contains(candidate.container) {
                 containers.append(candidate.container)
             }
+            var fileCustomTitle: String?
             for container in containers where !container.isEmpty {
                 let directory = root.appendingPathComponent(container, isDirectory: true)
                     .appendingPathComponent(seed.id, isDirectory: true)
                 if let title = ConversationTitleIndex.claudeCustomTitle(sessionDirectory: directory) {
-                    seed.title = title
+                    fileCustomTitle = title
                     break
                 }
             }
+            seed.title = fileCustomTitle
+                ?? roundCustomTitles[seed.id]
+                ?? conversationIndex.titles[seed.id]
+                ?? roundAITitles[seed.id]
+                ?? roundFallbackTitles[seed.id]
             seeds[key] = seed
         }
 
@@ -732,8 +777,26 @@ enum ClaudeJSONLScanner {
               (root["isSidechain"] as? Bool) != true,
               let sessionID = root["sessionId"] as? String,
               let message = root["message"] as? [String: Any],
-              let title = ConversationTitleIndex.userMessage(from: message["content"]) else { return nil }
+              let title = ConversationTitleIndex.fallbackUserTitle(from: message["content"]) else { return nil }
         return (sessionID, title)
+    }
+
+    private nonisolated static func isValidFallbackTitle(_ title: String) -> Bool {
+        !title.isEmpty
+            && !title.hasPrefix("Context handoff (full_thread_summary):")
+            && !title.hasPrefix("[Request interrupted by user")
+    }
+
+    private nonisolated static func parseTypedTitle(
+        _ root: [String: Any],
+        fallbackSessionID: String?
+    ) -> (sessionID: String, title: String, isCustom: Bool)? {
+        let type = root["type"] as? String
+        guard type == "custom-title" || type == "ai-title",
+              let raw = type == "custom-title" ? root["customTitle"] as? String : root["aiTitle"] as? String,
+              let title = ConversationTitleIndex.clean(raw),
+              let sessionID = (root["sessionId"] as? String) ?? fallbackSessionID else { return nil }
+        return (sessionID, title, type == "custom-title")
     }
 
     private nonisolated static func projectContainerName(root: URL, file: URL) -> String {

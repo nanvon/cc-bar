@@ -54,6 +54,11 @@ nonisolated struct ScanFileState: Sendable, Equatable, Codable {
     /// Claude 用：本文件续接的上一段对话 key。桌面端续接会换新 sessionId，把原对话的消息以新 sessionId
     /// 复制到新文件开头；复制行只在首次扫描时读到，所以记下来供之后的轮次生成对话种子。
     var claudeContinuationOf: String?
+    /// Claude 用：JSONL 内最后一条 `custom-title`（`customTitle`，T3 Code 只写这里不写文件）。
+    /// 空串表示已检查、没有；nil 表示旧缓存未检查，需一次性回填。
+    var claudeCustomTitle: String?
+    /// Claude 用：JSONL 内最后一条 `ai-title`（`aiTitle`）。空串 / nil 含义同 `claudeCustomTitle`。
+    var claudeAITitle: String?
     /// Codex 用：首字延迟与生成时长的跨批次计时状态（见 `CodexTimingState`）。
     var codexTiming: CodexTimingState?
 }

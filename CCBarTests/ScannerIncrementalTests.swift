@@ -1111,6 +1111,65 @@ final class ScannerIncrementalTests: XCTestCase {
         XCTAssertEqual(history.conversationSeeds.first?.title, "history 标题")
     }
 
+    /// T3 Code 只把标题写进 JSONL 的 `custom-title` 行；首条 user 是上下文交接文本时要继续找真实提问。
+    func testClaudeTitlePrefersInlineCustomTitleOverAIAndSkipsHandoff() throws {
+        let (projects, container) = try claudeContainer()
+        let handoffLine = #"{"type":"user","sessionId":"cccc","timestamp":"2026-10-15T00:00:00Z","message":{"role":"user","content":"Context handoff (full_thread_summary): Provider context handoff. Thread: 4da7383a-de06-4177-b375-6fc8dcecb28c."}}"#
+        try writeLines([
+            #"{"type":"custom-title","sessionId":"cccc","customTitle":"最初的改名"}"#,
+            #"{"type":"ai-title","sessionId":"cccc","aiTitle":"AI 自动标题"}"#,
+            handoffLine,
+            #"{"type":"user","sessionId":"cccc","timestamp":"2026-10-15T00:00:05Z","message":{"role":"user","content":"[Request interrupted by user for tool use]"}}"#,
+            #"{"type":"user","sessionId":"cccc","timestamp":"2026-10-15T00:00:10Z","message":{"role":"user","content":"真正的第一条提问"}}"#,
+            #"{"type":"custom-title","sessionId":"cccc","customTitle":"重命名后的标题"}"#,
+            claudeMessage(session: "cccc", id: "c1", minute: 1, output: 10),
+        ], to: container.appendingPathComponent("cccc.jsonl"))
+
+        let emptyIndex = ConversationTitleIndex.ClaudeIndex(titles: [:], projects: [:])
+        let first = ClaudeJSONLScanner.scan(previous: [:], seenMessageIds: [], root: projects, conversationIndex: emptyIndex)
+        XCTAssertEqual(first.conversationSeeds.first?.title, "重命名后的标题")
+        XCTAssertEqual(first.entries.count, 1)
+
+        // 增量轮次即使文件未变，也不丢 custom-title。
+        let second = ClaudeJSONLScanner.scan(previous: first.newState, seenMessageIds: first.newSeenIds, root: projects, conversationIndex: emptyIndex)
+        XCTAssertEqual(second.conversationSeeds.first?.title, "重命名后的标题")
+        XCTAssertEqual(second.entries.count, 0)
+
+        // history.jsonl 高于 ai-title、低于 custom-title。
+        let withHistory = ConversationTitleIndex.ClaudeIndex(titles: ["cccc": "history 标题"], projects: [:])
+        let history = ClaudeJSONLScanner.scan(previous: first.newState, seenMessageIds: first.newSeenIds, root: projects, conversationIndex: withHistory)
+        XCTAssertEqual(history.conversationSeeds.first?.title, "重命名后的标题")
+
+        // 只有 ai-title 时低于 history.jsonl；两者都没有 custom-title 时跳过交接文本取真实提问。
+        try writeLines([
+            #"{"type":"ai-title","sessionId":"cccc","aiTitle":"AI 自动标题"}"#,
+            handoffLine,
+            #"{"type":"user","sessionId":"cccc","timestamp":"2026-10-15T00:00:10Z","message":{"role":"user","content":"真正的第一条提问"}}"#,
+            claudeMessage(session: "cccc", id: "c1", minute: 1, output: 10),
+        ], to: container.appendingPathComponent("cccc.jsonl"))
+        let aiPreferred = ClaudeJSONLScanner.scan(previous: [:], seenMessageIds: [], root: projects, conversationIndex: emptyIndex)
+        XCTAssertEqual(aiPreferred.conversationSeeds.first?.title, "AI 自动标题")
+        let historyOverAI = ClaudeJSONLScanner.scan(previous: [:], seenMessageIds: [], root: projects, conversationIndex: withHistory)
+        XCTAssertEqual(historyOverAI.conversationSeeds.first?.title, "history 标题")
+
+        try writeLines([
+            handoffLine,
+            #"{"type":"user","sessionId":"cccc","timestamp":"2026-10-15T00:00:10Z","message":{"role":"user","content":"真正的第一条提问"}}"#,
+            claudeMessage(session: "cccc", id: "c1", minute: 1, output: 10),
+        ], to: container.appendingPathComponent("cccc.jsonl"))
+        // 旧缓存的 mtime/offset 未变但 fallbackTitle 是交接文本时，也会触发一次性回填并修正。
+        let oldState = first.newState.mapValues { state -> ScanFileState in
+            var copy = state
+            copy.claudeCustomTitle = nil
+            copy.claudeAITitle = nil
+            copy.fallbackTitle = "Context handoff (full_thread_summary): Provider context handoff. Thread: 4da7383a."
+            return copy
+        }
+        let backfilled = ClaudeJSONLScanner.scan(previous: oldState, seenMessageIds: first.newSeenIds, root: projects, conversationIndex: emptyIndex)
+        XCTAssertEqual(backfilled.conversationSeeds.first?.title, "真正的第一条提问")
+        XCTAssertEqual(backfilled.entries.count, 0, "回填重读旧文件不得重复入账")
+    }
+
     func testTitleCleanRemovesInjectedBlocks() {
         XCTAssertEqual(ConversationTitleIndex.clean("修复登录 <system-reminder>a\nb</system-reminder> 问题"), "修复登录 问题")
         XCTAssertEqual(ConversationTitleIndex.clean("看看这个<system-reminder>没有闭合"), "看看这个")
