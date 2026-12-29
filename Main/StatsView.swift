@@ -340,6 +340,18 @@ enum StatsServiceFilter: Hashable, CaseIterable {
         case .antigravity: return .antigravity
         }
     }
+
+    init?(usageApp: UsageApp) {
+        switch usageApp {
+        case .codex: self = .codex
+        case .claude: self = .claude
+        case .cursor: self = .cursor
+        case .pi: self = .pi
+        case .opencode: self = .opencode
+        case .dsh: self = .dsh
+        case .antigravity: self = .antigravity
+        }
+    }
 }
 
 enum StatsViewMode: Hashable, CaseIterable {
@@ -422,6 +434,7 @@ struct StatsView: View {
     /// 时间线窗口视角全局统一，与历史周期的选择分别记忆。
     private var timelineWindow: QuotaLimitKind { session.timelineWindow }
     @State private var pendingNavigation: StatsNavigationRequest?
+    @State private var manualQuotaTarget: ManualQuotaSheetTarget?
     /// 概览 / 额度页的滚动画布是否已离开顶部，决定顶栏分隔线是否显示（见 `showsTopBarDivider`）。
     @State private var canvasScrolled = false
     /// 一屏高度分配的实测值（规则见 `overviewBottomRowMinHeight`）：概览 KPI 行、概览下排。
@@ -486,11 +499,17 @@ struct StatsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
+        .sheet(item: $manualQuotaTarget) { target in
+            ManualQuotaSheet(app: target.app)
+                .id(target.app)
+        }
         .onAppear {
             reconcileServiceFilter()
             consumePendingConversation()
+            consumePendingManualQuota()
         }
         .onChange(of: appState.pendingStatsConversation) { _, _ in consumePendingConversation() }
+        .onChange(of: appState.pendingManualQuotaApp) { _, _ in consumePendingManualQuota() }
         .onChange(of: SettingsStore.shared.usageServiceVisibility) { _, _ in
             reconcileServiceFilter()
         }
@@ -602,6 +621,13 @@ struct StatsView: View {
         return min(Self.overviewUsageRowMaxHeight, max(Self.overviewUsageRowMinHeight, remaining.rounded(.down)))
     }
 
+    private func consumePendingManualQuota() {
+        guard let app = appState.pendingManualQuotaApp else { return }
+        appState.pendingManualQuotaApp = nil
+        viewMode = .quota
+        manualQuotaTarget = ManualQuotaSheetTarget(app: app)
+    }
+
     private func consumePendingConversation() {
         guard let request = appState.pendingStatsConversation else { return }
         appState.pendingStatsConversation = nil
@@ -639,12 +665,11 @@ struct StatsView: View {
     // MARK: Quota
 
     /// 额度页随侧栏服务筛选：全部 → 按服务顺序、在设置里开了额度和「额度页」的 Codex / Claude / Antigravity；
-    /// 单选只看该服务；其他服务没有额度周期与额度历史，整页显示空态。
+    /// 纯本地模式下只要已填手动额度（或支持手动填入且当前筛选了该服务）也进入对应区块；单选只看该服务。
     private var quotaApps: [UsageApp] {
         let settings = SettingsStore.shared
         let ordered: [UsageApp] = settings.orderedProviders.compactMap { provider in
-            guard settings.effectiveQuotaPageVisibility(for: provider.app) else { return nil }
-            return provider.app.usageApp
+            settings.effectiveQuotaPageVisibility(for: provider.app) ? provider.app.usageApp : nil
         }
         guard let app = serviceFilter.usageApp else { return ordered }
         return ordered.contains(app) ? [app] : []
@@ -652,7 +677,19 @@ struct StatsView: View {
 
     /// 周期卡和历史周期由本机用量算出；「统计页」关闭的服务不再扫描，这两块不显示它，只保留额度变化。
     private var quotaCycleApps: [UsageApp] {
-        quotaApps.filter { SettingsStore.shared.isUsageServiceVisible($0) }
+        quotaApps.filter {
+            SettingsStore.shared.isUsageServiceVisible($0) || manualModeApp(forUsageApp: $0) != nil
+        }
+    }
+
+    private func manualModeApp(forUsageApp usageApp: UsageApp) -> QuotaApp? {
+        guard let app = QuotaApp.allCases.first(where: { $0.usageApp == usageApp }),
+              ManualQuotaSupport.supports(app)
+        else { return nil }
+        let settings = SettingsStore.shared
+        let hasOnlineSnapshot = !settings.isEffectiveLocalOnly(for: app)
+            && appState.primaryQuotaStates[app]?.snapshot != nil
+        return hasOnlineSnapshot ? nil : app
     }
 
     /// 额度页空着是因为设置里关掉了额度或「额度页」，而不是服务本身没有额度周期。
@@ -673,8 +710,14 @@ struct StatsView: View {
             } else {
                 let cycleApps = quotaCycleApps
                 if !cycleApps.isEmpty {
-                    QuotaCycleCardsSection(apps: cycleApps, isWide: isWide)
-                        .zIndex(1)
+                    QuotaCycleCardsSection(
+                        apps: cycleApps,
+                        isWide: isWide,
+                        onEditManualQuota: { app, _ in
+                            manualQuotaTarget = ManualQuotaSheetTarget(app: app)
+                        }
+                    )
+                    .zIndex(1)
                     QuotaCycleHistorySection(apps: cycleApps, isWide: isWide)
                 }
                 quotaTimelineSection(isWide: isWide)
@@ -685,36 +728,18 @@ struct StatsView: View {
 
     private var quotaEmptyState: some View {
         let reason = quotaPageHiddenReason
-        let title: String = if let name = reason.name {
-            tr("\(name) is hidden on this page", "\(name) 未在额度页显示")
-        } else if reason.hidden {
-            tr("No agents shown on this page", "额度页没有要显示的服务")
-        } else {
-            tr("No quota data", "暂无额度数据")
-        }
-        let message: String = if reason.name != nil {
-            tr(
-                "Turn it on and select Quota page in Settings → Agents & Accounts.",
-                "在「设置 → 服务与账号」中开启它并点亮「额度页」后显示。"
-            )
-        } else if reason.hidden {
-            tr(
-                "Turn on Codex, Claude Code or Antigravity and select Quota page in Settings → Agents & Accounts.",
-                "在「设置 → 服务与账号」中开启 Codex、Claude Code 或 Antigravity 并点亮「额度页」后显示。"
-            )
-        } else {
-            tr(
-                "Only Codex, Claude Code, and Antigravity report quota cycles.",
-                "只有 Codex、Claude Code 与 Antigravity 提供额度周期。"
-            )
-        }
         return VStack(spacing: 8) {
             Image(systemName: "gauge.with.needle")
                 .font(.system(size: 24))
                 .foregroundStyle(.tertiary)
-            Text(title)
+            Text(reason.name.map { tr("\($0) is hidden on this page", "\($0) 未在额度页显示") }
+                 ?? (reason.hidden ? tr("No agents shown on this page", "额度页没有要显示的服务") : tr("No quota data", "暂无额度数据")))
                 .font(.system(size: 13, weight: .medium))
-            Text(message)
+            Text(reason.name != nil
+                 ? tr("Turn it on and select Quota page in Settings → Agents & Accounts.", "在「设置 → 服务与账号」中开启它并点亮「额度页」后显示。")
+                 : (reason.hidden
+                    ? tr("Turn on Codex, Claude Code or Antigravity and select Quota page in Settings → Agents & Accounts.", "在「设置 → 服务与账号」中开启 Codex、Claude Code 或 Antigravity 并点亮「额度页」后显示。")
+                    : tr("Only Codex, Claude Code, and Antigravity report quota cycles.", "只有 Codex、Claude Code 与 Antigravity 提供额度周期。")))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1018,6 +1043,20 @@ struct StatsView: View {
         for app in quotaApps where apps.contains(app) {
             switch app {
             case .codex:
+                if manualModeApp(forUsageApp: .codex) != nil {
+                    let key = manualCycleAccountKey(for: .codex)
+                    let snap = appState.quotaSnapshot(for: .codex)
+                    if let snap, shouldShowTimelineSection(accountKey: key, snapshot: snap, accountExists: true) {
+                        sections.append(timelineSection(
+                            accountKey: key,
+                            title: "Codex",
+                            app: .codex,
+                            snapshot: snap,
+                            isLoading: false
+                        ))
+                    }
+                    continue
+                }
                 let key = QuotaHistoryAccountKey.codexPrimary(accountId: appState.codexAccount?.accountId)
                 var addedPrimaryCodex = false
                 if shouldShowTimelineSection(accountKey: key, snapshot: appState.codexQuota, accountExists: appState.codexAccount != nil) {
@@ -1044,6 +1083,20 @@ struct StatsView: View {
                     ))
                 }
             case .claude:
+                if manualModeApp(forUsageApp: .claude) != nil {
+                    let key = manualCycleAccountKey(for: .claude)
+                    let snap = appState.quotaSnapshot(for: .claude)
+                    if let snap, shouldShowTimelineSection(accountKey: key, snapshot: snap, accountExists: true) {
+                        sections.append(timelineSection(
+                            accountKey: key,
+                            title: "Claude Code",
+                            app: .claude,
+                            snapshot: snap,
+                            isLoading: false
+                        ))
+                    }
+                    continue
+                }
                 let key = QuotaHistoryAccountKey.claudePrimary(
                     email: appState.claudeAccount?.email,
                     accountUuid: appState.claudeAccount?.accountUuid
@@ -1058,6 +1111,20 @@ struct StatsView: View {
                     ))
                 }
             case .antigravity:
+                if manualModeApp(forUsageApp: .antigravity) != nil {
+                    let key = manualCycleAccountKey(for: .antigravity)
+                    let snap = appState.quotaSnapshot(for: .antigravity)
+                    if let snap, shouldShowTimelineSection(accountKey: key, snapshot: snap, accountExists: true) {
+                        sections.append(timelineSection(
+                            accountKey: key,
+                            title: "Antigravity · Gemini",
+                            app: .antigravity,
+                            snapshot: snap,
+                            isLoading: false
+                        ))
+                    }
+                    continue
+                }
                 let key = QuotaHistoryAccountKey.antigravityPrimary(email: appState.antigravityAccount?.email)
                 if shouldShowTimelineSection(accountKey: key, snapshot: appState.antigravityQuota, accountExists: appState.antigravityAccount != nil) {
                     sections.append(timelineSection(
@@ -1101,6 +1168,7 @@ struct StatsView: View {
         kind: QuotaLimitKind,
         snapshot: QuotaSnapshot?
     ) -> QuotaTimelineWindow? {
+        let manualExpired = snapshot.map { appState.quotaSource(for: $0.app) == .manual && isManualWindowExpired(app: $0.app, kind: kind) } ?? false
         let events = timelineEvents(for: accountKey, kind: kind)
         let sample = appState.quotaHistory.lastSamples[
             QuotaHistoryStore.seriesKey(accountKey: accountKey, limitKind: kind)
@@ -1110,7 +1178,9 @@ struct StatsView: View {
 
         return QuotaTimelineWindow(
             kind: kind,
-            currentRemaining: snapshotWindow?.isCappedByWeeklyLimit == true ? 0 : (sample?.remainingPercent ?? roundedRemaining(snapshotWindow)),
+            currentRemaining: manualExpired
+                ? nil
+                : (snapshotWindow?.isCappedByWeeklyLimit == true ? 0 : (sample?.remainingPercent ?? roundedRemaining(snapshotWindow))),
             latestSampleAt: sample?.sampledAt,
             resetsAt: snapshotWindow?.resetsAt,
             periods: QuotaHistoryStore.timelinePeriods(
@@ -1119,6 +1189,12 @@ struct StatsView: View {
                 limitKind: kind
             )
         )
+    }
+
+    private func isManualWindowExpired(app: QuotaApp?, kind: QuotaLimitKind) -> Bool {
+        guard let app, let entry = appState.manualQuotaEntry(for: app) else { return false }
+        let wKind: ManualQuotaWindowKind = kind == .fiveHour ? .fiveHour : .weekly
+        return entry.freshness(for: wKind)?.isExpired == true
     }
 
     private func roundedRemaining(_ window: QuotaWindow?) -> Int? {
@@ -3888,3 +3964,4 @@ private extension Decimal {
         NSDecimalNumber(decimal: self).doubleValue
     }
 }
+

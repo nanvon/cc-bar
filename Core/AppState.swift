@@ -183,10 +183,16 @@ final class AppState {
     /// Popover「最近对话」点击后要在统计页对话视图里选中的对话；StatsView 消费后清空。
     var pendingStatsConversation: PendingStatsConversation?
 
+    /// Popover 点击手动额度「更新」后请求主窗口额度页打开对应录入弹窗；StatsView 消费后清空。
+    var pendingManualQuotaApp: QuotaApp?
+
     /// 首次启动时由 bootstrap 设为 true,触发 Onboarding 窗口
     var shouldShowOnboarding: Bool = false
 
     var primaryQuotaStates: [QuotaApp: PrimaryQuotaState] = [:]
+
+    /// 纯本地模式下用户手动填入的额度（独立持久化在 manual-quota.json，不写入官方缓存 / 历史 / 提醒）。
+    var manualQuotas: [QuotaApp: ManualQuotaProviderEntry] = [:]
 
     var codexQuota: QuotaSnapshot? {
         get { quotaSnapshot(for: .codex) }
@@ -387,6 +393,7 @@ final class AppState {
         raw: QuotaSnapshot, entry: String, identity: QuotaAlertIdentity?, entryVersion: UInt64, settingsVersion: UInt64
     ) {
         guard !AppRuntime.isRunningUnitTests, let identity else { return }
+        if entry == "primary:\(raw.app.rawValue)", quotaSource(for: raw.app) == .manual { return }
         let display = entry == "primary:\(raw.app.rawValue)" ? quotaSnapshot(for: raw.app) : importedCodexQuotas[entry]
         quotaNotifications.enqueue(QuotaAlertObservation(
             id: UUID(), identity: identity, entry: entry, entryVersion: entryVersion,
@@ -474,6 +481,7 @@ final class AppState {
         }
 
         loadQuotaCache()
+        loadManualQuotas()
         loadQuotaHistory()
         loadQuotaCycles()
         reloadImportedCodexAccounts()
@@ -955,16 +963,97 @@ final class AppState {
         }
     }
 
+    private func loadManualQuotas() {
+        manualQuotas = ManualQuotaStorage.load().providers
+    }
+
+    private func persistManualQuotas() {
+        let payload = ManualQuotaPayload(providers: manualQuotas)
+        do {
+            try ManualQuotaStorage.save(payload)
+        } catch {
+            AppLog.error(.persistence, "manual quota write failed: \(Redact.error(error))")
+        }
+    }
+
+    func manualQuotaEntry(for app: QuotaApp) -> ManualQuotaProviderEntry? {
+        guard let entry = manualQuotas[app], entry.fiveHour != nil || entry.weekly != nil else { return nil }
+        return entry
+    }
+
+    /// 保存单个服务的手动额度。严格隔离，不写入 quota-cache / 折线采样 / 历史周期 / 提醒。
+    func saveManualQuota(
+        for app: QuotaApp,
+        fiveHour: (remainingPercent: Double, resetsAt: Date?)?,
+        weekly: (remainingPercent: Double, resetsAt: Date?)?,
+        now: Date = Date()
+    ) {
+        guard ManualQuotaSupport.supports(app) else { return }
+        let previous = manualQuotas[app]
+        let nextFiveHour = fiveHour.map {
+            ManualQuotaWindowEntry.resolvedForSave(
+                kind: .fiveHour,
+                remainingPercent: $0.remainingPercent,
+                resetsAt: $0.resetsAt,
+                previous: previous?.fiveHour,
+                now: now
+            )
+        }
+        let nextWeekly = weekly.map {
+            ManualQuotaWindowEntry.resolvedForSave(
+                kind: .weekly,
+                remainingPercent: $0.remainingPercent,
+                resetsAt: $0.resetsAt,
+                previous: previous?.weekly,
+                now: now
+            )
+        }
+        let entry = ManualQuotaProviderEntry(
+            fiveHour: nextFiveHour,
+            weekly: nextWeekly,
+            updatedAt: now
+        )
+        if entry.hasAnyWindow {
+            manualQuotas[app] = entry
+        } else {
+            manualQuotas.removeValue(forKey: app)
+        }
+        persistManualQuotas()
+        FloatingPanelController.shared.sync()
+    }
+
+    /// 清除单个服务的手动额度；不影响纯本地开关与官方缓存。
+    func clearManualQuota(for app: QuotaApp) {
+        guard manualQuotas.removeValue(forKey: app) != nil else { return }
+        persistManualQuotas()
+        FloatingPanelController.shared.sync()
+    }
+
+    /// 优先规则：
+    /// - 纯本地模式下：只返回手动额度快照（不透出旧的在线缓存）。
+    /// - 联网模式下：在线官方快照优先，仅当有效在线快照不存在时回退手动快照。
     func quotaSnapshot(for app: QuotaApp) -> QuotaSnapshot? {
-        primaryQuotaStates[app]?.snapshot
+        if SettingsStore.shared.isEffectiveLocalOnly(for: app) {
+            return manualQuotas[app]?.toQuotaSnapshot(for: app)
+        }
+        return primaryQuotaStates[app]?.snapshot ?? manualQuotas[app]?.toQuotaSnapshot(for: app)
     }
 
     func quotaError(for app: QuotaApp) -> String? {
-        primaryQuotaStates[app]?.error
+        if SettingsStore.shared.isEffectiveLocalOnly(for: app) {
+            return nil
+        }
+        return primaryQuotaStates[app]?.error
     }
 
     func quotaSource(for app: QuotaApp) -> QuotaSnapshotSource? {
-        primaryQuotaStates[app]?.source
+        if SettingsStore.shared.isEffectiveLocalOnly(for: app) {
+            return manualQuotas[app] != nil ? .manual : nil
+        }
+        if primaryQuotaStates[app]?.snapshot != nil {
+            return primaryQuotaStates[app]?.source
+        }
+        return manualQuotas[app] != nil ? .manual : nil
     }
 
     func refreshState(for app: QuotaApp) -> QuotaRefreshState {
@@ -1557,13 +1646,14 @@ final class AppState {
     }
 
     private func mirrorPrimaryCodexQuota(toImportedId id: String) {
-        importedCodexQuotas[id] = codexQuota
-        importedCodexSources[id] = codexQuotaSource
-        importedCodexErrors[id] = codexQuotaError
+        let onlineState = primaryQuotaStates[.codex]
+        importedCodexQuotas[id] = onlineState?.snapshot
+        importedCodexSources[id] = onlineState?.source
+        importedCodexErrors[id] = onlineState?.error
         importedCodexRefreshStates[id] = codexRefreshState
         importedCodexResetCredits[id] = resetCredits(for: .codex)
 
-        if let snapshot = codexQuota, codexQuotaSource == .api {
+        if let snapshot = onlineState?.snapshot, onlineState?.source == .api {
             recordImportedCodexQuotaHistory(
                 id: id,
                 snapshot: snapshot,
@@ -2433,7 +2523,7 @@ final class AppState {
                 }
                 codexAccount = account
             }
-            let previousSnapshot = codexQuota
+            let previousSnapshot = primaryQuotaStates[.codex]?.snapshot
             storeQuota(.codex, snapshot: fetched.snapshot, source: .api)
             // OAuth 缺少 user 时也采用接口回填；已知身份冲突则不产生提醒。
             if nonEmpty(fetched.accountId).map({ $0 == account.accountId }) ?? true,
@@ -2448,7 +2538,7 @@ final class AppState {
                 account: account,
                 accessToken: activeToken,
                 previousSnapshot: previousSnapshot,
-                currentSnapshot: codexQuota ?? fetched.snapshot,
+                currentSnapshot: primaryQuotaStates[.codex]?.snapshot ?? fetched.snapshot,
                 reason: reason,
                 alertEntryVersion: alertEntryVersion
             )
@@ -2872,8 +2962,9 @@ final class AppState {
     }
 
     private func storeQuota(_ app: QuotaApp, snapshot: QuotaSnapshot, source: QuotaSnapshotSource) {
+        guard source != .manual else { return }
         let updatedAt = Date()
-        let mergedSnapshot = snapshot.preservingFutureResetDates(from: quotaSnapshot(for: app), now: updatedAt)
+        let mergedSnapshot = snapshot.preservingFutureResetDates(from: primaryQuotaStates[app]?.snapshot, now: updatedAt)
         updatePrimaryState(app) { state in
             state.snapshot = mergedSnapshot
             state.source = source

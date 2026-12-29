@@ -147,6 +147,8 @@ nonisolated enum QuotaSnapshotSource: String, Sendable, Codable {
     case cliFallback
     /// 兼容旧版 Antigravity CLI 缓存。
     case antigravityCLI
+    /// 纯本地模式下用户手动填入的官方额度。
+    case manual
 
     var displayName: String {
         switch self {
@@ -155,6 +157,7 @@ nonisolated enum QuotaSnapshotSource: String, Sendable, Codable {
         case .cache: return "缓存"
         case .cliFallback: return "Claude CLI"
         case .antigravityCLI: return "Antigravity CLI"
+        case .manual: return "手动"
         }
     }
 }

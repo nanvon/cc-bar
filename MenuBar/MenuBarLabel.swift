@@ -8,13 +8,17 @@ struct MenuBarLabel: View {
         Image(nsImage: MenuBarBadgeImage.make(
             providers: visibleProviders,
             snapshots: snapshots,
-            window: SettingsStore.shared.menuBarWindow
+            window: SettingsStore.shared.menuBarWindow,
+            manualQuotas: manualQuotas,
+            now: Date()
         ))
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel(MenuBarBadgeImage.accessibilityLabel(
             providers: visibleProviders,
             snapshots: snapshots,
-            window: SettingsStore.shared.menuBarWindow
+            window: SettingsStore.shared.menuBarWindow,
+            manualQuotas: manualQuotas,
+            now: Date()
         ))
     }
 
@@ -27,6 +31,15 @@ struct MenuBarLabel: View {
     private var snapshots: [QuotaApp: QuotaSnapshot] {
         Dictionary(uniqueKeysWithValues: QuotaApp.allCases.compactMap { app in
             appState.quotaSnapshot(for: app).map { (app, $0) }
+        })
+    }
+
+    private var manualQuotas: [QuotaApp: ManualQuotaProviderEntry] {
+        Dictionary(uniqueKeysWithValues: QuotaApp.allCases.compactMap { app in
+            guard appState.quotaSource(for: app) == .manual,
+                  let entry = appState.manualQuotaEntry(for: app)
+            else { return nil }
+            return (app, entry)
         })
     }
 }
@@ -58,13 +71,20 @@ enum MenuBarBadgeImage {
     static func make(
         providers: [QuotaProviderDescriptor],
         snapshots: [QuotaApp: QuotaSnapshot],
-        window: MenuBarWindowChoice
+        window: MenuBarWindowChoice,
+        manualQuotas: [QuotaApp: ManualQuotaProviderEntry] = [:],
+        now: Date = Date()
     ) -> NSImage {
         let items = providers.map { provider in
             BadgeItem(
                 logo: provider.logoName,
                 fallback: provider.fallback,
-                text: pctText(snapshots[provider.app], window: window)
+                text: pctText(
+                    snapshots[provider.app],
+                    window: window,
+                    manualQuota: manualQuotas[provider.app],
+                    now: now
+                )
             )
         }
 
@@ -108,13 +128,21 @@ enum MenuBarBadgeImage {
     static func accessibilityLabel(
         providers: [QuotaProviderDescriptor],
         snapshots: [QuotaApp: QuotaSnapshot],
-        window: MenuBarWindowChoice
+        window: MenuBarWindowChoice,
+        manualQuotas: [QuotaApp: ManualQuotaProviderEntry] = [:],
+        now: Date = Date()
     ) -> String {
         let parts = providers.map { provider in
             if snapshots[provider.app]?.isUnlimited == true {
                 return "\(provider.title) Unlimited"
             }
-            return "\(provider.title) \(pctText(snapshots[provider.app], window: window))"
+            let text = pctText(
+                snapshots[provider.app],
+                window: window,
+                manualQuota: manualQuotas[provider.app],
+                now: now
+            )
+            return "\(provider.title) \(text)"
         }
         return parts.isEmpty ? "CCBar" : parts.joined(separator: ", ")
     }
@@ -126,12 +154,31 @@ enum MenuBarBadgeImage {
         ]
     }
 
-    private static func pctText(_ snap: QuotaSnapshot?, window: MenuBarWindowChoice) -> String {
+    private static func pctText(
+        _ snap: QuotaSnapshot?,
+        window: MenuBarWindowChoice,
+        manualQuota: ManualQuotaProviderEntry? = nil,
+        now: Date = Date()
+    ) -> String {
         guard let snap else { return "--" }
         if snap.isUnlimited == true { return "∞" }
         let limits = MenuBarQuotaSelection.limits(in: snap, choice: window)
         guard !limits.isEmpty else { return "--" }
-        return limits.map { pctOrPlaceholder($0.window) }.joined(separator: "/")
+        return limits.map { limit in
+            guard let manualQuota,
+                  let kind = manualKind(for: limit),
+                  manualQuota.freshness(for: kind, now: now)?.isExpired == true
+            else { return pctOrPlaceholder(limit.window) }
+            return "--"
+        }.joined(separator: "/")
+    }
+
+    private static func manualKind(for limit: QuotaLimit) -> ManualQuotaWindowKind? {
+        switch limit.kind {
+        case .fiveHour: return .fiveHour
+        case .weekly: return .weekly
+        case .modelWeekly, .unknown: return nil
+        }
     }
 
     private static func pctOrPlaceholder(_ window: QuotaWindow?) -> String {

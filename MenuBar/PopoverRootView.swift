@@ -147,11 +147,21 @@ struct PopoverRootView: View {
         // 额度刷新批次进行中时先显示过程,等所有 Provider 的请求结束后再显示
         // "X 前已刷新"。用批次状态而不是 `isRefreshing`:后者还包含本地用量扫描
         // 和 statuspage 请求,会让"刷新中"在额度已经取完后继续停留。
+        if allPopoverAppsAreManual {
+            if let latest = latestManualUpdatedAt {
+                return tr(
+                    "Manual quota · \(Self.shortClockTime(latest))",
+                    "手动额度 · \(Self.shortClockTime(latest))"
+                )
+            }
+            return tr("Manual quota", "手动额度")
+        }
+
         if appState.isRefreshingQuotas {
             return tr("refreshing…", "刷新中…")
         }
 
-        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverOnlinePrimaryApps.map { appState.refreshState(for: $0) }
         let latest = states.compactMap(\.lastSuccessAt).max()
         let failing = states.contains { $0.lastError != nil }
         let networkDown = Self.allFailuresAreNetwork(states)
@@ -307,7 +317,10 @@ struct PopoverRootView: View {
             serviceStatus: serviceStatus(for: provider.app),
             // 用量开关关闭后不再扫描该服务，费用会停在旧值，不显示。
             showsCost: provider.showsCost
-                && (provider.app.usageApp.map { SettingsStore.shared.isUsageServiceVisible($0) } ?? false)
+                && (provider.app.usageApp.map { SettingsStore.shared.isUsageServiceVisible($0) } ?? false),
+            source: appState.quotaSource(for: provider.app),
+            manualEntry: appState.manualQuotaEntry(for: provider.app),
+            onEditManualQuota: { editManualQuota(provider.app) }
         )
     }
 
@@ -416,8 +429,9 @@ struct PopoverRootView: View {
     /// 间隔下断网后仍有 3 分钟显示绿色"在线",6 分钟后才变红。`lastError` 在每次成功时
     /// 由 `storeXxx` 清空,所以它非空就等于"最近一次尝试没成功"。
     private var headerState: CCRefreshState? {
+        if allPopoverAppsAreManual { return nil }
         let settings = SettingsStore.shared
-        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverOnlinePrimaryApps.map { appState.refreshState(for: $0) }
         guard !states.isEmpty else { return nil }
         let latest = states.compactMap(\.lastSuccessAt).max()
         let failing = states.contains { $0.lastError != nil }
@@ -440,7 +454,7 @@ struct PopoverRootView: View {
     /// 状态点 tooltip。失败态用专门文案,而不是只说"数据陈旧"——用户需要知道
     /// 看到的数字是上一次成功留下的,不是现在的。
     private func headerStateTooltip(_ state: CCRefreshState) -> String {
-        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverOnlinePrimaryApps.map { appState.refreshState(for: $0) }
         guard states.contains(where: { $0.lastError != nil }) else { return state.tooltip }
         if Self.allFailuresAreNetwork(states) {
             return tr(
@@ -458,6 +472,35 @@ struct PopoverRootView: View {
         SettingsStore.shared.orderedPopoverProviders.compactMap {
             SettingsStore.shared.effectivePopoverVisibility(for: $0.app) ? $0.app : nil
         }
+    }
+
+    private var popoverOnlinePrimaryApps: [QuotaApp] {
+        popoverPrimaryApps.filter { appState.quotaSource(for: $0) != .manual }
+    }
+
+    private var allPopoverAppsAreManual: Bool {
+        let apps = popoverPrimaryApps
+        return !apps.isEmpty && apps.allSatisfy { appState.quotaSource(for: $0) == .manual }
+    }
+
+    private var latestManualUpdatedAt: Date? {
+        popoverPrimaryApps
+            .compactMap { appState.manualQuotaEntry(for: $0)?.updatedAt }
+            .max()
+    }
+
+    private func editManualQuota(_ app: QuotaApp) {
+        if let usageApp = app.usageApp {
+            appState.mainWindowSession.serviceFilter = StatsServiceFilter(usageApp: usageApp) ?? .all
+        }
+        appState.pendingManualQuotaApp = app
+        activateAndOpenMain(tab: .stats)
+    }
+
+    fileprivate static func shortClockTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
     }
 
     // MARK: Open main window
@@ -698,6 +741,9 @@ private struct ServiceBlockView: View {
     let todayCost: Decimal?
     let serviceStatus: ServiceStatus?
     let showsCost: Bool
+    var source: QuotaSnapshotSource? = nil
+    var manualEntry: ManualQuotaProviderEntry? = nil
+    var onEditManualQuota: (() -> Void)? = nil
 
     @State private var isResetCreditsExpanded = false
 
@@ -712,7 +758,7 @@ private struct ServiceBlockView: View {
             if isResetCreditsExpanded, let resetCredits, resetCount > 0 {
                 ResetCreditsInlinePanel(snapshot: resetCredits)
             }
-            if let message = shortError(error) {
+            if !isManual, let message = shortError(error) {
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10))
@@ -760,6 +806,14 @@ private struct ServiceBlockView: View {
 
             Spacer(minLength: 4)
 
+            if isManual, let onEditManualQuota {
+                Button(tr("Update", "更新"), action: onEditManualQuota)
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .layoutPriority(1)
+            }
+
             if resetCount > 0 || serviceStatus != nil {
                 HStack(spacing: 6) {
                     if let resetCredits, resetCount > 0 {
@@ -790,7 +844,16 @@ private struct ServiceBlockView: View {
 
     @ViewBuilder
     private var headerSubtitleView: some View {
-        if let email = headerMeta.email, let plan = headerMeta.plan {
+        if isManual, let entry = manualEntry {
+            Text(tr(
+                "Manual · \(PopoverRootView.shortClockTime(entry.updatedAt))",
+                "手动 · \(PopoverRootView.shortClockTime(entry.updatedAt))"
+            ))
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .lineLimit(1)
+        } else if let email = headerMeta.email, let plan = headerMeta.plan {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text(plan)
                     .font(.system(size: 11))
@@ -858,7 +921,7 @@ private struct ServiceBlockView: View {
                             .kerning(-0.8)
                             .foregroundStyle(primaryColor)
                             .lineLimit(1)
-                        if hasPrimaryLimit {
+                        if hasPrimaryLimit && !isManualPrimaryExpired {
                             Text("%")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(primaryColor.opacity(0.75))
@@ -881,17 +944,24 @@ private struct ServiceBlockView: View {
                 // Unlimited 没有可填充的比例，进度条会被读成「已用满」；左栏已经写了
                 // 「不限额度」，这里不再重复第二遍，只保留计费周期重置时间。
                 if !isUnlimited {
-                    ProgressBar(value: primaryRemaining / 100, tint: primaryColor, height: 7)
+                    ProgressBar(value: isManualPrimaryExpired ? 0 : primaryRemaining / 100, tint: primaryColor, height: 7)
                 }
 
                 VStack(spacing: 1) {
                     HStack(spacing: 0) {
-                        QuotaWindowStatusText(
-                            window: snapshot?.primaryLimit?.window,
-                            isApplicable: !isUnlimited
-                        )
+                        Group {
+                            if isManualPrimaryExpired {
+                                Text(tr("Update needed", "待更新"))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                QuotaWindowStatusText(
+                                    window: snapshot?.primaryLimit?.window,
+                                    isApplicable: !isUnlimited
+                                )
+                                .foregroundStyle(.primary)
+                            }
+                        }
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.primary)
                         .lineLimit(1)
 
                         Spacer(minLength: 8)
@@ -935,9 +1005,10 @@ private struct ServiceBlockView: View {
 
     private func compactLimitRow(_ limit: QuotaLimit) -> some View {
         let remaining = limit.window.remainingPercent
-        let color = statusColor(remainingPercent: remaining, tint: tint)
+        let expired = isManualLimitExpired(limit)
+        let color: Color = expired ? .secondary : statusColor(remainingPercent: remaining, tint: tint)
         return HStack(spacing: 10) {
-            Text(compactLimitLabel(limit))
+            Text(isManual ? manualCompactLabel(limit, kind: manualKind(for: limit)) : compactLimitLabel(limit))
                 .font(.system(size: 9, weight: .semibold))
                 .kerning(0.6)
                 .foregroundStyle(.tertiary)
@@ -945,7 +1016,7 @@ private struct ServiceBlockView: View {
                 .minimumScaleFactor(app == .antigravity ? 0.75 : 1)
                 .frame(width: 72, alignment: .leading)
 
-            ProgressBar(value: remaining / 100, tint: color, height: 2.5)
+            ProgressBar(value: expired ? 0 : remaining / 100, tint: color, height: 2.5)
 
             Text("\(Int(remaining.rounded()))%")
                 .font(.system(size: 10.5, weight: .medium))
@@ -953,18 +1024,33 @@ private struct ServiceBlockView: View {
                 .foregroundStyle(color)
                 .frame(width: 32, alignment: .trailing)
 
-            compactLimitStatus(limit)
+            compactLimitStatus(limit, expired: expired)
                 // 68pt 放得下悬浮 /「绝对时间」下的跨天格式 `MM-dd HH:mm`（10.5pt 约 61pt）。
                 .frame(width: 68, alignment: .trailing)
         }
     }
 
     @ViewBuilder
-    private func compactLimitStatus(_ limit: QuotaLimit) -> some View {
-        QuotaWindowStatusText(window: limit.window)
-            .font(.system(size: 10.5))
-            .foregroundStyle(.tertiary)
-            .lineLimit(1)
+    private func compactLimitStatus(_ limit: QuotaLimit, expired: Bool = false) -> some View {
+        if expired {
+            Text(tr("Update needed", "待更新"))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        } else {
+            QuotaWindowStatusText(window: limit.window)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+    }
+
+    private func manualCompactLabel(_ limit: QuotaLimit, kind: ManualQuotaWindowKind?) -> String {
+        switch kind {
+        case .fiveHour: return app == .antigravity ? "GEMINI 5H" : "5H"
+        case .weekly: return app == .claude ? "ALL" : (app == .antigravity ? "GEMINI WK" : "WEEKLY")
+        case nil: return compactLimitLabel(limit)
+        }
     }
 
     private func compactLimitLabel(_ limit: QuotaLimit) -> String {
@@ -1013,8 +1099,30 @@ private struct ServiceBlockView: View {
         snapshot?.primaryWindow?.remainingPercent ?? 0
     }
 
+    private var isManual: Bool {
+        source == .manual
+    }
+
+    private func manualKind(for limit: QuotaLimit) -> ManualQuotaWindowKind? {
+        switch limit.kind {
+        case .fiveHour: return .fiveHour
+        case .weekly: return .weekly
+        case .modelWeekly, .unknown: return nil
+        }
+    }
+
+    private func isManualLimitExpired(_ limit: QuotaLimit?) -> Bool {
+        guard isManual, let limit, let kind = manualKind(for: limit) else { return false }
+        return manualEntry?.freshness(for: kind, now: Date())?.isExpired ?? false
+    }
+
+    private var isManualPrimaryExpired: Bool {
+        isManualLimitExpired(snapshot?.primaryLimit)
+    }
+
     private var primaryColor: Color {
         guard hasPrimaryLimit, !isUnlimited else { return .secondary }
+        if isManualPrimaryExpired { return .secondary }
         return statusColor(remainingPercent: primaryRemaining, tint: tint)
     }
 
@@ -1050,6 +1158,7 @@ private struct ServiceBlockView: View {
     }
 
     private var primaryValueText: String {
+        if isManualPrimaryExpired { return "--" }
         guard let window = snapshot?.primaryWindow else { return "--" }
         return "\(Int(window.remainingPercent.rounded()))"
     }

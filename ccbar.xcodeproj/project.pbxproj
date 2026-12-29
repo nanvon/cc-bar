@@ -76,6 +76,7 @@
 		49C2AF01000000000001AABB /* NetworkProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2AF01000000000001AAAA /* NetworkProxy.swift */; };
 		49C1BF09000000000001AABB /* UpdateCheckerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1BF09000000000001AAAA /* UpdateCheckerTests.swift */; };
 		49C1BF02000000000001AABB /* QuotaRefreshPlanTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1BF02000000000001AAAA /* QuotaRefreshPlanTests.swift */; };
+		49C1DE02000000000001AABB /* ManualQuotaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1DE01000000000001AAAA /* ManualQuotaTests.swift */; };
 		49C1CC05000000000001AABB /* CommandCodeQuotaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1CC05000000000001AAAA /* CommandCodeQuotaTests.swift */; };
 		49C1CC09000000000001AABB /* OpenCodeGoQuotaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1CC09000000000001AAAA /* OpenCodeGoQuotaTests.swift */; };
 		49C1BF03000000000001AABB /* ImportedCodexStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1BF03000000000001AAAA /* ImportedCodexStoreTests.swift */; };
@@ -103,6 +104,9 @@
 		49C1CC07000000000001AABB /* OpenCodeGoQuotaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1CC07000000000001AAAA /* OpenCodeGoQuotaClient.swift */; };
 		49C1CC04000000000001AABB /* CommandCodeCredentialSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1CC04000000000001AAAA /* CommandCodeCredentialSheet.swift */; };
 		49C1CC08000000000001AABB /* OpenCodeGoCredentialSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1CC08000000000001AAAA /* OpenCodeGoCredentialSheet.swift */; };
+		49C1DD01000000000001AABB /* ManualQuotaModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1DD01000000000001AAAA /* ManualQuotaModels.swift */; };
+		49C1DD02000000000001AABB /* ManualQuotaStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1DD02000000000001AAAA /* ManualQuotaStorage.swift */; };
+		49C1DD03000000000001AABB /* ManualQuotaEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1DD03000000000001AAAA /* ManualQuotaEditorView.swift */; };
 		49C1B150000000000001AABB /* UsageModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B150000000000001AAAA /* UsageModels.swift */; };
 		49C1B151000000000001AABB /* Pricing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B151000000000001AAAA /* Pricing.swift */; };
 		49C1B152000000000001AABB /* JSONLLineReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B152000000000001AAAA /* JSONLLineReader.swift */; };
@@ -231,6 +235,7 @@
 		49C1BF08000000000001AAAA /* UpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateChecker.swift; sourceTree = "<group>"; };
 		49C2AF01000000000001AAAA /* NetworkProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkProxy.swift; sourceTree = "<group>"; };
 		49C1BF09000000000001AAAA /* UpdateCheckerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateCheckerTests.swift; sourceTree = "<group>"; };
+		49C1DE01000000000001AAAA /* ManualQuotaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualQuotaTests.swift; sourceTree = "<group>"; };
 		49C1BF02000000000001AAAA /* QuotaRefreshPlanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuotaRefreshPlanTests.swift; sourceTree = "<group>"; };
 		49C1CC05000000000001AAAA /* CommandCodeQuotaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandCodeQuotaTests.swift; sourceTree = "<group>"; };
 		49C1CC09000000000001AAAA /* OpenCodeGoQuotaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeGoQuotaTests.swift; sourceTree = "<group>"; };
@@ -259,6 +264,9 @@
 		49C1CC07000000000001AAAA /* OpenCodeGoQuotaClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeGoQuotaClient.swift; sourceTree = "<group>"; };
 		49C1CC04000000000001AAAA /* CommandCodeCredentialSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandCodeCredentialSheet.swift; sourceTree = "<group>"; };
 		49C1CC08000000000001AAAA /* OpenCodeGoCredentialSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeGoCredentialSheet.swift; sourceTree = "<group>"; };
+		49C1DD01000000000001AAAA /* ManualQuotaModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualQuotaModels.swift; sourceTree = "<group>"; };
+		49C1DD02000000000001AAAA /* ManualQuotaStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualQuotaStorage.swift; sourceTree = "<group>"; };
+		49C1DD03000000000001AAAA /* ManualQuotaEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualQuotaEditorView.swift; sourceTree = "<group>"; };
 		49C1B150000000000001AAAA /* UsageModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageModels.swift; sourceTree = "<group>"; };
 		49C1B151000000000001AAAA /* Pricing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pricing.swift; sourceTree = "<group>"; };
 		49C1B152000000000001AAAA /* JSONLLineReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONLLineReader.swift; sourceTree = "<group>"; };
@@ -495,6 +503,7 @@
 				49C2AD05000000000001AAAA /* QuotaAlertStore.swift */,
 				49C1B105000000000001AAAA /* Settings.swift */,
 				49C1B106000000000001AAAA /* QuotaCache.swift */,
+				49C1DD02000000000001AAAA /* ManualQuotaStorage.swift */,
 				49C1B108000000000001AAAA /* QuotaHistoryStore.swift */,
 				49C1BA10000000000001AAAA /* QuotaCycleStore.swift */,
 				49C1B107000000000001AAAA /* ScanCache.swift */,
@@ -513,6 +522,7 @@
 			isa = PBXGroup;
 			children = (
 				49C1B120000000000001AAAA /* QuotaModels.swift */,
+				49C1DD01000000000001AAAA /* ManualQuotaModels.swift */,
 				49C1B121000000000001AAAA /* CodexTokenRefresher.swift */,
 				49C1B122000000000001AAAA /* CodexQuotaClient.swift */,
 				49C1D101000000000001AAAA /* AntigravityQuotaClient.swift */,
@@ -609,6 +619,7 @@
 				49C1B161000000000001AAAA /* MainWindowRootView.swift */,
 				49C2AC03000000000001AAAA /* AppUpdateWindow.swift */,
 				49C1B162000000000001AAAA /* StatsView.swift */,
+				49C1DD03000000000001AAAA /* ManualQuotaEditorView.swift */,
 				49C1B1F0000000000001AAAA /* StatsOverviewModel.swift */,
 				49C1B163000000000001AAAA /* DesignSystem.swift */,
 				49C1B164000000000001AAAA /* ConversationStatsView.swift */,
@@ -646,6 +657,7 @@
 				49C1BC12000000000001AAAA /* CursorAuthTests.swift */,
 				49C1BC15000000000001AAAA /* CursorUsageFetcherTests.swift */,
 				49C1BF02000000000001AAAA /* QuotaRefreshPlanTests.swift */,
+				49C1DE01000000000001AAAA /* ManualQuotaTests.swift */,
 				49C1CC05000000000001AAAA /* CommandCodeQuotaTests.swift */,
 				49C1CC09000000000001AAAA /* OpenCodeGoQuotaTests.swift */,
 				49C1BF03000000000001AAAA /* ImportedCodexStoreTests.swift */,
@@ -839,6 +851,9 @@
 				4931AC642FC02A4200EE598C /* SettingsRootView.swift in Sources */,
 				49C1CC04000000000001AABB /* CommandCodeCredentialSheet.swift in Sources */,
 				49C1CC08000000000001AABB /* OpenCodeGoCredentialSheet.swift in Sources */,
+				49C1DD01000000000001AABB /* ManualQuotaModels.swift in Sources */,
+				49C1DD02000000000001AABB /* ManualQuotaStorage.swift in Sources */,
+				49C1DD03000000000001AABB /* ManualQuotaEditorView.swift in Sources */,
 				4931AC652FC02A4200EE598C /* PopoverRootView.swift in Sources */,
 				4931AC662FC02A4200EE598C /* AppState.swift in Sources */,
 				4931AC672FC02A4200EE598C /* AppDelegate.swift in Sources */,
@@ -957,6 +972,7 @@
 				49C1BC12000000000001AABB /* CursorAuthTests.swift in Sources */,
 				49C1BC15000000000001AABB /* CursorUsageFetcherTests.swift in Sources */,
 				49C1BF02000000000001AABB /* QuotaRefreshPlanTests.swift in Sources */,
+				49C1DE02000000000001AABB /* ManualQuotaTests.swift in Sources */,
 				49C1CC05000000000001AABB /* CommandCodeQuotaTests.swift in Sources */,
 				49C1CC09000000000001AABB /* OpenCodeGoQuotaTests.swift in Sources */,
 				49C1BF03000000000001AABB /* ImportedCodexStoreTests.swift in Sources */,

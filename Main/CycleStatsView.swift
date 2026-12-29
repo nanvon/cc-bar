@@ -10,6 +10,8 @@ struct QuotaCycleCardsSection: View {
     /// 受侧栏服务筛选约束：全部 → 已启用的 Codex / Claude / Antigravity；单选时只含该服务。
     let apps: [UsageApp]
     let isWide: Bool
+    /// 手动额度模式下点击卡片标签行齿轮按钮时回调（由额度页弹出录入 sheet）。
+    var onEditManualQuota: ((QuotaApp, QuotaLimitKind) -> Void)? = nil
 
     /// 当前鼠标悬停在底部模型/缓存构成行上的周期卡；用于拉起自定义浮层并提升层级。
     @State private var hoveredCard: CycleCardKey?
@@ -22,6 +24,10 @@ struct QuotaCycleCardsSection: View {
     private static let cardHeight: CGFloat = 162
 
     /// 只有显示 Codex 卡时才需要交代其他 Agent 的口径。
+    private var hasManualCard: Bool {
+        apps.contains { manualModeApp(for: $0) != nil }
+    }
+
     private var includesOtherAgents: Bool {
         apps.contains(.codex) && !SettingsStore.shared.enabledCodexSubscriptionSources.isEmpty
     }
@@ -31,15 +37,20 @@ struct QuotaCycleCardsSection: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(tr("Full-quota estimate", "额度用满预估"))
                     .font(.system(size: 13, weight: .semibold))
-                Text(includesOtherAgents
+                Text(hasManualCard
                     ? tr(
-                        "Estimated from local usage, including Codex subscription usage in enabled agents, and the official used percentage.",
-                        "按本机用量（含已启用 Agent 的 Codex 订阅用量）和官方已用比例估算。"
+                        "Uses manually entered quota percentages and local usage. For reference only.",
+                        "使用手动填入的额度比例与本机用量估算，仅供参考。"
                     )
-                    : tr(
-                        "Estimated from local usage and the official used percentage. For reference only.",
-                        "按本机用量和官方已用比例估算，仅供参考。"
-                    ))
+                    : (includesOtherAgents
+                        ? tr(
+                            "Estimated from local usage, including Codex subscription usage in enabled agents, and the official used percentage.",
+                            "按本机用量（含已启用 Agent 的 Codex 订阅用量）和官方已用比例估算。"
+                        )
+                        : tr(
+                            "Estimated from local usage and the official used percentage. For reference only.",
+                            "按本机用量和官方已用比例估算，仅供参考。"
+                        )))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -88,11 +99,16 @@ struct QuotaCycleCardsSection: View {
 
     private func currentCycleCard(app: UsageApp, kind: QuotaLimitKind) -> some View {
         let cardKey = CycleCardKey(app: app, kind: kind)
-        let summary = currentSummary(app: app, kind: kind)
+        let manualApp = manualModeApp(for: app)
+        let summary = manualApp != nil
+            ? manualSummary(app: app, kind: kind, manualApp: manualApp!)
+            : currentSummary(app: app, kind: kind)
         let isHovered = hoveredCard == cardKey
         return Group {
             if let summary {
                 cycleCardBody(summary, app: app, kind: kind, cardKey: cardKey, isHovered: isHovered)
+            } else if let manualApp {
+                manualCardEmptyState(app: app, kind: kind, manualApp: manualApp)
             } else {
                 cycleCardEmptyState(app: app, kind: kind)
             }
@@ -119,8 +135,15 @@ struct QuotaCycleCardsSection: View {
         cardKey: CycleCardKey,
         isHovered: Bool
     ) -> some View {
+        let manualWindowEntry = manualWindowEntry(for: app, kind: kind)
+        let manualFreshness = manualWindowEntry.map {
+            $0.freshness(kind: kind == .fiveHour ? .fiveHour : .weekly)
+        }
+        let isManualExpired = manualFreshness?.isExpired == true
+        let isManualStale = manualFreshness == .stale
+        // 过期时保留最后已知比例但置灰展示（避免显示 0% 像回满），右侧状态用文字标明待更新。
         let usedPercent = max(0, min(100, summary.cycle.latestUsedPercent))
-        let color = officialColor(remaining: 100 - usedPercent)
+        let color: Color = isManualExpired ? .secondary : officialColor(remaining: 100 - usedPercent)
 
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
@@ -131,11 +154,47 @@ struct QuotaCycleCardsSection: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                    Spacer(minLength: 6)
-                    ResetTimeText(resetsAt: summary.cycle.endAt)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let manualWindowEntry {
+                        if isManualExpired {
+                            Text(tr("Update needed", "待更新"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        } else if let resetAt = manualWindowEntry.resetsAt {
+                            ResetTimeText(resetsAt: resetAt)
+                                .font(.system(size: 11))
+                                .foregroundStyle(isManualStale ? .secondary : .tertiary)
+                                .lineLimit(1)
+                        } else {
+                            Text(isManualStale ? tr("Older entry", "较旧") : tr("No reset time", "未填重置"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    } else {
+                        ResetTimeText(resetsAt: summary.cycle.endAt)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    if let manualApp = manualModeApp(for: app), let onEditManualQuota {
+                        Button {
+                            onEditManualQuota(manualApp, kind)
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 16)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .pointingHandCursor()
+                        .help(tr("Edit manual quota", "设置手动额度"))
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -164,7 +223,14 @@ struct QuotaCycleCardsSection: View {
                             .padding(.vertical, 1.5)
                             .background(.primary.opacity(0.06), in: Capsule())
                             .lineLimit(1)
-                            .help(weeklyRatioTooltip(ratio: ratio, remainingWeeklyPercent: 100 - usedPercent))
+                            .help(
+                manualModeApp(for: app) != nil
+                    ? tr(
+                        String(format: "Estimated from your manual entries this cycle: 5h consumed %d%%, weekly consumed %d%%.", ratio.fiveHourConsumedPercent, ratio.weeklyConsumedPercent),
+                        String(format: "按本周期手动录入累计估算：5H 累计消耗 %d%%，周累计消耗 %d%%。", ratio.fiveHourConsumedPercent, ratio.weeklyConsumedPercent)
+                    )
+                    : weeklyRatioTooltip(ratio: ratio, remainingWeeklyPercent: 100 - usedPercent)
+            )
                         }
                     }
                 }
@@ -186,7 +252,9 @@ struct QuotaCycleCardsSection: View {
                             .minimumScaleFactor(0.8)
                         Spacer(minLength: 6)
                         // 显式标出「已用」，避免与下方时间线的「剩余 %」方向混淆；颜色仍按剩余状态表达。
-                        Text(tr(String(format: "%.0f%% used", usedPercent), String(format: "已用 %.0f%%", usedPercent)))
+                        Text(isManualExpired
+                             ? tr("Last known \(Int(usedPercent.rounded()))%", "上次已用 \(Int(usedPercent.rounded()))%")
+                             : tr(String(format: "%.0f%% used", usedPercent), String(format: "已用 %.0f%%", usedPercent)))
                             .font(.system(size: 11, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(color)
@@ -333,6 +401,59 @@ struct QuotaCycleCardsSection: View {
         .padding(14)
     }
 
+    /// 手动额度模式下未填写某窗口时的卡片空态：版式与在线空态卡一致，右上角提供齿轮设置入口。
+    private func manualCardEmptyState(app: UsageApp, kind: QuotaLimitKind, manualApp: QuotaApp) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                ServiceTile(app: app, size: 12)
+                Text(cycleCardTitle(app: app, kind: kind))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 4)
+                if let onEditManualQuota {
+                    Button {
+                        onEditManualQuota(manualApp, kind)
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .pointingHandCursor()
+                    .help(tr("Edit manual quota", "设置手动额度"))
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 6) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text(tr("Manual quota not entered", "尚未填入手动额度"))
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+
+            Text(tr(
+                "Click the gear icon above to enter this window from the official page.",
+                "点击右上角齿轮填入官方页面的该窗口额度。"
+            ))
+            .font(.system(size: 10.5))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+    }
+
     // MARK: - 数据
 
     private func currentSummary(
@@ -365,11 +486,158 @@ struct QuotaCycleCardsSection: View {
         appState.cycleAccountKey(for: app)
     }
 
+    /// 当前不展示在线官方快照（纯本地、额度已暂停或在线无快照）且支持手动额度的服务返回对应 QuotaApp。
+    private func manualModeApp(for usageApp: UsageApp) -> QuotaApp? {
+        guard let app = QuotaApp.allCases.first(where: { $0.usageApp == usageApp }),
+              ManualQuotaSupport.supports(app)
+        else { return nil }
+        let settings = SettingsStore.shared
+        let hasOnlineSnapshot = !settings.isEffectiveLocalOnly(for: app)
+            && appState.primaryQuotaStates[app]?.snapshot != nil
+        return hasOnlineSnapshot ? nil : app
+    }
+
+    private func manualSummary(
+        app: UsageApp,
+        kind: QuotaLimitKind,
+        manualApp: QuotaApp,
+        now: Date = Date()
+    ) -> CycleUsageSummary? {
+        guard let entry = appState.manualQuotaEntry(for: manualApp),
+              let windowEntry = entry.entry(for: kind == .fiveHour ? .fiveHour : .weekly)
+        else { return nil }
+        let windowKind: ManualQuotaWindowKind = kind == .fiveHour ? .fiveHour : .weekly
+        let usedPercent = max(0, min(100, 100 - windowEntry.remainingPercent))
+
+        let startAt = windowEntry.cycleStartAt ?? windowEntry.recordedAt
+        let endAt = (windowEntry.resetsAt.map { max($0, startAt.addingTimeInterval(60)) })
+            ?? startAt.addingTimeInterval(TimeInterval(windowKind.windowSeconds))
+        let key = manualCycleAccountKey(for: app)
+        let cycleID = "manual|\(key)|\(windowKind.rawValue)|\(Int(endAt.timeIntervalSince1970))"
+        let segmentID = "\(cycleID)|seg"
+
+        let cycle = QuotaCycleRecord(
+            id: cycleID,
+            accountKey: key,
+            app: app,
+            limitID: kind == .fiveHour ? "five-hour" : "weekly",
+            limitKind: kind,
+            startAt: startAt,
+            endAt: endAt,
+            scheduledEndAt: endAt,
+            firstSampleAt: windowEntry.recordedAt,
+            lastSampleAt: windowEntry.recordedAt,
+            latestUsedPercent: usedPercent,
+            allowanceSegments: [
+                QuotaCycleAllowanceSegment(
+                    id: segmentID,
+                    startAt: startAt,
+                    endAt: nil,
+                    baselineUsedPercent: 0,
+                    latestUsedPercent: usedPercent,
+                    maximumUsedPercent: usedPercent,
+                    firstSampleAt: windowEntry.recordedAt,
+                    lastSampleAt: windowEntry.recordedAt,
+                    startReason: .initial
+                )
+            ],
+            source: .manual,
+            boundaryQuality: .observed
+        )
+
+        let stats = localUsageTotals(app: app, from: startAt, to: min(now, endAt))
+        return CycleUsageSummary(
+            cycle: cycle,
+            totals: stats.totals,
+            currentAllowanceTotals: stats.totals,
+            quality: .exact,
+            modelShares: stats.modelShares,
+            currentAllowanceModelShares: stats.modelShares
+        )
+    }
+
     private func hasAccount(_ app: UsageApp) -> Bool {
         accountKey(for: app) != nil
     }
 
+    private func manualWindowEntry(for usageApp: UsageApp, kind: QuotaLimitKind) -> ManualQuotaWindowEntry? {
+        guard let manualApp = manualModeApp(for: usageApp) else { return nil }
+        return appState.manualQuotaEntry(for: manualApp)?.entry(for: kind == .fiveHour ? .fiveHour : .weekly)
+    }
+
+    private func localUsageTotals(
+        app: UsageApp,
+        from: Date,
+        to: Date
+    ) -> (totals: UsageTotals, modelShares: [CycleModelShare]) {
+        guard to > from else { return (.zero, []) }
+        let cal = Calendar.current
+        // 会话桶有精确 firstAt/lastAt，可排除周期起点前、终点后的会话桶，避免把当天其他时间段的 5H 用量算进来。
+        let dayStart = cal.startOfDay(for: from)
+        let nextDayEnd = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: to)) ?? to
+        let allowedExternal = SettingsStore.shared.enabledCycleSubscriptionSourcesByApp[app] ?? []
+        let sessionBuckets = appState.usageService.conversationAggregator
+            .snapshot().buckets.filter { bucket in
+                guard bucket.lastAt >= from && bucket.firstAt < to else { return false }
+                guard bucket.day >= dayStart && bucket.day < nextDayEnd else { return false }
+                guard bucket.app == app || (allowedExternal.contains(bucket.app) && bucket.app != app) else { return false }
+                return CycleUsageAggregator.isSubscriptionUsage(app: bucket.app, model: bucket.model)
+                    && !CycleUsageAggregator.isBridgedAntigravityModel(bucket.model)
+            }
+
+        var totals = UsageTotals.zero
+        var byModel: [String: UsageTotals] = [:]
+        for bucket in sessionBuckets {
+            let model = ModelIdentity.parse(bucket.model).model
+            let subTotals = UsageTotals(
+                inputTokens: bucket.inputTokens,
+                outputTokens: bucket.outputTokens,
+                cacheReadTokens: bucket.cacheReadTokens,
+                cacheCreationTokens: bucket.cacheCreationTokens,
+                costUSD: bucket.costUSD,
+                requestCount: bucket.requestCount,
+                hasUnpricedUsage: bucket.hasUnpricedUsage
+            )
+            byModel[model, default: .zero].add(subTotals)
+            totals.add(subTotals)
+        }
+
+        // Antigravity 插件对话库（bridge）的精确条目额外并入
+        if app == .antigravity {
+            let bridge = appState.usageService.antigravityBridge
+            let entries = bridge.entries.filter { $0.timestamp >= from && $0.timestamp < to }
+            if !entries.isEmpty {
+                let agg = CycleUsageAggregator()
+                let cycle = QuotaCycleRecord(
+                    id: "manual-bridge", accountKey: manualCycleAccountKey(for: .antigravity),
+                    app: .antigravity, limitID: "bridge", limitKind: .fiveHour,
+                    startAt: from, endAt: to, scheduledEndAt: to,
+                    firstSampleAt: nil, lastSampleAt: nil, latestUsedPercent: 0,
+                    allowanceSegments: [], source: .manual, boundaryQuality: .observed
+                )
+                _ = agg.ingest(entries: entries, cycles: [cycle], accountSegments: [])
+                for b in agg.snapshot() {
+                    byModel[b.model, default: .zero].add(UsageTotals(
+                        inputTokens: b.inputTokens, outputTokens: b.outputTokens,
+                        cacheReadTokens: b.cacheReadTokens, cacheCreationTokens: b.cacheCreationTokens,
+                        costUSD: b.costUSD, requestCount: b.requestCount, hasUnpricedUsage: b.hasUnpricedUsage
+                    ))
+                    totals.add(UsageTotals(
+                        inputTokens: b.inputTokens, outputTokens: b.outputTokens,
+                        cacheReadTokens: b.cacheReadTokens, cacheCreationTokens: b.cacheCreationTokens,
+                        costUSD: b.costUSD, requestCount: b.requestCount, hasUnpricedUsage: b.hasUnpricedUsage
+                    ))
+                }
+            }
+        }
+
+        return (totals, CycleUsageSummary.buildModelShares(from: byModel))
+    }
+
     private func weeklyToFiveHourRatio(app: UsageApp) -> WeeklyToFiveHourRatio? {
+        if let manualApp = manualModeApp(for: app) {
+            return appState.manualQuotaEntry(for: manualApp)?.weeklyToFiveHourRatio()
+        }
         guard let accountKey = accountKey(for: app) else { return nil }
         return QuotaCycleStore.weeklyToFiveHourRatio(
             payload: appState.quotaCycles,
@@ -402,6 +670,11 @@ struct QuotaCycleCardsSection: View {
             )
         )
     }
+}
+
+/// 手动额度模式下内存展示使用的合成账号键（不写入磁盘周期或历史存储）。
+func manualCycleAccountKey(for usageApp: UsageApp) -> String {
+    "manual-primary|\(usageApp.rawValue)"
 }
 
 private extension AppState {
