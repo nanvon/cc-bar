@@ -245,6 +245,75 @@ nonisolated struct ManualQuotaProviderEntry: Sendable, Equatable, Codable {
         )
     }
 
+    /// 手动额度模式下内存展示使用的合成账号键（不写入磁盘周期或历史存储）。
+    static func manualCycleAccountKey(for usageApp: UsageApp) -> String {
+        "manual-primary|\(usageApp.rawValue)"
+    }
+
+    /// 构造供内存 `CycleUsageAggregator` 使用的手动周期记录（绝不写入磁盘历史）。
+    func manualCycleRecord(for app: QuotaApp, kind: ManualQuotaWindowKind) -> QuotaCycleRecord? {
+        guard ManualQuotaSupport.supports(app),
+              let usageApp = app.usageApp,
+              let windowEntry = entry(for: kind)
+        else { return nil }
+        let limitKind = kind.limitKind
+        let usedPercent = max(0, min(100, 100 - windowEntry.remainingPercent))
+        let startAt = windowEntry.cycleStartAt ?? windowEntry.recordedAt
+        let endAt = (windowEntry.resetsAt.map { max($0, startAt.addingTimeInterval(60)) })
+            ?? startAt.addingTimeInterval(TimeInterval(kind.windowSeconds))
+        let key = Self.manualCycleAccountKey(for: usageApp)
+        let cycleID = "manual|\(key)|\(kind.rawValue)|\(Int(endAt.timeIntervalSince1970))"
+        let segmentID = "\(cycleID)|seg"
+
+        return QuotaCycleRecord(
+            id: cycleID,
+            accountKey: key,
+            app: usageApp,
+            limitID: limitKind == .fiveHour ? "five-hour" : "weekly",
+            limitKind: limitKind,
+            startAt: startAt,
+            endAt: endAt,
+            scheduledEndAt: endAt,
+            firstSampleAt: windowEntry.recordedAt,
+            lastSampleAt: windowEntry.recordedAt,
+            latestUsedPercent: usedPercent,
+            allowanceSegments: [
+                QuotaCycleAllowanceSegment(
+                    id: segmentID,
+                    startAt: startAt,
+                    endAt: nil,
+                    baselineUsedPercent: 0,
+                    latestUsedPercent: usedPercent,
+                    maximumUsedPercent: usedPercent,
+                    firstSampleAt: windowEntry.recordedAt,
+                    lastSampleAt: windowEntry.recordedAt,
+                    startReason: .initial
+                )
+            ],
+            source: .manual,
+            boundaryQuality: .observed
+        )
+    }
+
+    /// 按服务合并手动周期的时间范围，生成供内存 `CycleUsageAggregator` 使用的合成账号段。
+    static func manualAccountSegments(for cycles: [QuotaCycleRecord]) -> [QuotaCycleAccountSegment] {
+        Dictionary(grouping: cycles, by: \.app)
+            .compactMap { usageApp, appCycles -> QuotaCycleAccountSegment? in
+                guard let startAt = appCycles.map(\.startAt).min(),
+                      let endAt = appCycles.map(\.endAt).max()
+                else { return nil }
+                let accountKey = manualCycleAccountKey(for: usageApp)
+                return QuotaCycleAccountSegment(
+                    id: "manual-seg|\(accountKey)|\(Int(startAt.timeIntervalSince1970))|\(Int(endAt.timeIntervalSince1970))",
+                    accountKey: accountKey,
+                    app: usageApp,
+                    startAt: startAt,
+                    endAt: endAt
+                )
+            }
+            .sorted { $0.app.rawValue < $1.app.rawValue }
+    }
+
     /// 转换为 `QuotaSnapshot` 供现有 Popover / 菜单栏 / 悬浮窗复用渲染。
     /// 不写入 `quota-cache.json`、折线历史、历史周期或低额度提醒。
     func toQuotaSnapshot(for app: QuotaApp) -> QuotaSnapshot? {

@@ -538,6 +538,10 @@ final class AppState {
                 AppLog.info(.usage, "cycle usage rebuild requested \(reason)")
                 await usageService.rebuildCycleUsageForRecentChanges(reasons: [reason])
             }
+            // 启动时若有手动额度，补算一次内存周期用量（不写入磁盘历史）。
+            if !manualCycleRecords().isEmpty {
+                await usageService.rebuildManualCycleUsage()
+            }
         }
         // 启动后异步拉一次服务状态;后续由 Scheduler 5 分钟刷新一次
         Task { await refreshServiceStatus() }
@@ -981,6 +985,27 @@ final class AppState {
         return entry
     }
 
+    /// 当前不展示在线官方快照（纯本地、额度已暂停或在线无快照）且支持手动额度的服务返回对应 QuotaApp。
+    func activeManualCycleApp(for usageApp: UsageApp) -> QuotaApp? {
+        guard let app = QuotaApp.allCases.first(where: { $0.usageApp == usageApp }),
+              ManualQuotaSupport.supports(app)
+        else { return nil }
+        let hasOnlineSnapshot = !SettingsStore.shared.isEffectiveLocalOnly(for: app)
+            && primaryQuotaStates[app]?.snapshot != nil
+        return hasOnlineSnapshot ? nil : app
+    }
+
+    /// 当前处于手动模式且已录入窗口的周期记录，仅用于内存 `CycleUsageAggregator` 计算，不落盘。
+    func manualCycleRecords() -> [QuotaCycleRecord] {
+        ManualQuotaSupport.supportedApps.flatMap { app -> [QuotaCycleRecord] in
+            guard let usageApp = app.usageApp,
+                  activeManualCycleApp(for: usageApp) == app,
+                  let entry = manualQuotaEntry(for: app)
+            else { return [] }
+            return ManualQuotaWindowKind.allCases.compactMap { entry.manualCycleRecord(for: app, kind: $0) }
+        }
+    }
+
     /// 保存单个服务的手动额度。严格隔离，不写入 quota-cache / 折线采样 / 历史周期 / 提醒。
     func saveManualQuota(
         for app: QuotaApp,
@@ -1020,6 +1045,7 @@ final class AppState {
         }
         persistManualQuotas()
         FloatingPanelController.shared.sync()
+        usageService.requestManualCycleRebuild()
     }
 
     /// 清除单个服务的手动额度；不影响纯本地开关与官方缓存。
@@ -1027,6 +1053,7 @@ final class AppState {
         guard manualQuotas.removeValue(forKey: app) != nil else { return }
         persistManualQuotas()
         FloatingPanelController.shared.sync()
+        usageService.requestManualCycleRebuild()
     }
 
     /// 优先规则：

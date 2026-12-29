@@ -276,4 +276,118 @@ extension ManualQuotaTests {
         )
         XCTAssertEqual(afterWindow.netConsumedPercent, 0)
     }
+
+    func testManualCycleSplitsCrossBoundaryConversationByEntryTimestamp() {
+        let cycleStart = base.addingTimeInterval(5 * 3600)
+        let cycleEnd = cycleStart.addingTimeInterval(5 * 3600)
+        let entry = ManualQuotaProviderEntry(
+            fiveHour: ManualQuotaWindowEntry(
+                remainingPercent: 56,
+                resetsAt: cycleEnd,
+                recordedAt: cycleStart.addingTimeInterval(90 * 60),
+                cycleStartAt: cycleStart
+            ),
+            weekly: nil,
+            updatedAt: cycleStart.addingTimeInterval(90 * 60)
+        )
+        guard let cycle = entry.manualCycleRecord(for: .antigravity, kind: .fiveHour) else {
+            return XCTFail("expected manual five-hour cycle record")
+        }
+        XCTAssertEqual(cycle.source, .manual)
+        XCTAssertEqual(cycle.startAt, cycleStart)
+        XCTAssertEqual(cycle.endAt, cycleEnd)
+        XCTAssertEqual(cycle.latestUsedPercent, 44)
+
+        let segments = ManualQuotaProviderEntry.manualAccountSegments(for: [cycle])
+        let day = Calendar.current.startOfDay(for: cycleStart)
+        let beforeEntry = UsageEntry(
+            app: .antigravity,
+            conversationKey: "antigravity:shared-conv",
+            model: "gemini-4-helium",
+            speed: .standard,
+            day: day,
+            timestamp: cycleStart.addingTimeInterval(-3600),
+            inputTokens: 1000,
+            outputTokens: 200,
+            cacheReadTokens: 300,
+            cacheCreationTokens: 0,
+            requestCount: 1,
+            costUSD: Decimal(string: "1.5")
+        )
+        let insideEntry = UsageEntry(
+            app: .antigravity,
+            conversationKey: "antigravity:shared-conv",
+            model: "gemini-4-helium",
+            speed: .standard,
+            day: day,
+            timestamp: cycleStart.addingTimeInterval(1800),
+            inputTokens: 400,
+            outputTokens: 100,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            requestCount: 1,
+            costUSD: Decimal(string: "0.5")
+        )
+        let afterEntry = UsageEntry(
+            app: .antigravity,
+            conversationKey: "antigravity:shared-conv",
+            model: "gemini-4-helium",
+            speed: .standard,
+            day: day,
+            timestamp: cycleEnd,
+            inputTokens: 900,
+            outputTokens: 100,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            requestCount: 1,
+            costUSD: Decimal(string: "2.0")
+        )
+
+        let aggregator = CycleUsageAggregator()
+        aggregator.rebuild(
+            exactEntries: [beforeEntry, insideEntry, afterEntry],
+            cycles: [cycle],
+            accountSegments: segments
+        )
+        let summaries = aggregator.summaries(
+            cycles: [cycle],
+            kind: .fiveHour,
+            app: .antigravity,
+            otherAgentSourcesByApp: [:],
+            now: cycleStart.addingTimeInterval(2 * 3600)
+        )
+        XCTAssertEqual(summaries.count, 1)
+        XCTAssertEqual(summaries[0].currentAllowanceTotals.totalTokens, 500)
+        XCTAssertEqual(summaries[0].currentAllowanceTotals.costUSD, Decimal(string: "0.5"))
+        XCTAssertEqual(summaries[0].currentAllowanceTotals.requestCount, 1)
+    }
+
+    func testManualCycleSourceAppsRespectsExternalAndFrozenFlags() {
+        let cycle = ManualQuotaProviderEntry(
+            fiveHour: ManualQuotaWindowEntry(
+                remainingPercent: 70,
+                resetsAt: base.addingTimeInterval(5 * 3600),
+                recordedAt: base,
+                cycleStartAt: base
+            ),
+            weekly: nil,
+            updatedAt: base
+        ).manualCycleRecord(for: .antigravity, kind: .fiveHour)!
+
+        let apps = UsageService.manualCycleSourceApps(
+            cycles: [cycle],
+            otherAgentSourcesByApp: [.antigravity: [.dsh, .opencode]],
+            localUsageApps: [.antigravity, .dsh, .claude],
+            isDshHistoryFrozen: true
+        )
+        XCTAssertEqual(apps, [.antigravity])
+
+        let withDsh = UsageService.manualCycleSourceApps(
+            cycles: [cycle],
+            otherAgentSourcesByApp: [.antigravity: [.dsh, .pi]],
+            localUsageApps: [.antigravity, .dsh, .pi],
+            isDshHistoryFrozen: false
+        )
+        XCTAssertEqual(withDsh, [.antigravity, .dsh, .pi])
+    }
 }
