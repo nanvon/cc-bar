@@ -16,24 +16,19 @@ struct FloatingContentView: View {
             settings.effectiveFloatingVisibility(for: $0.app)
         }
 
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(providers) { provider in
-                    FloatingRow(
-                        logoName: provider.logoName,
-                        fallback: provider.fallback,
-                        tint: provider.app.tintColor,
-                        snapshot: appState.quotaSnapshot(for: provider.app),
-                        source: appState.quotaSource(for: provider.app),
-                        manualEntry: appState.manualQuotaEntry(for: provider.app),
-                        now: context.date
-                    )
-                }
-                if providers.isEmpty {
-                    Text(tr("No agents", "未启用任何 Agent"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(providers) { provider in
+                FloatingRow(
+                    logoName: provider.logoName,
+                    fallback: provider.fallback,
+                    tint: provider.app.tintColor,
+                    snapshot: appState.quotaSnapshot(for: provider.app)
+                )
+            }
+            if providers.isEmpty {
+                Text(tr("No agents", "未启用任何 Agent"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 14)
@@ -65,9 +60,6 @@ private struct FloatingRow: View {
     let fallback: String
     let tint: Color
     let snapshot: QuotaSnapshot?
-    let source: QuotaSnapshotSource?
-    let manualEntry: ManualQuotaProviderEntry?
-    var now: Date = Date()
 
     /// 百分比列固定宽：13pt semibold 的「100%」约 36pt，按最宽值定宽，各行进度条才等长。
     private static let percentWidth: CGFloat = 38
@@ -93,16 +85,8 @@ private struct FloatingRow: View {
                     .foregroundStyle(.secondary)
                     .frame(width: Self.percentWidth, alignment: .trailing)
             } else {
-                VStack(alignment: .leading, spacing: 2) {
-                    ProgressBar(value: barValue, tint: barColor, height: 4)
-                        .frame(minWidth: 56)
-                    if isManual {
-                        Text(isManualExpired ? tr("Manual · update", "手动 · 待更新") : tr("Manual", "手动"))
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-                }
+                ProgressBar(value: barValue, tint: barColor, height: 4)
+                    .frame(minWidth: 56)
 
                 Text(percentText)
                     .font(.system(size: 13, weight: .semibold))
@@ -114,28 +98,18 @@ private struct FloatingRow: View {
         }
     }
 
-    private var isManual: Bool {
-        source == .manual
-    }
-
-    private var isManualExpired: Bool {
-        guard isManual else { return false }
-        return manualEntry?.isAllExpired(now: now) ?? true
-    }
-
     private var barValue: Double {
-        guard !isManualExpired, let window = snapshot?.primaryWindow else { return 0 }
+        guard let window = snapshot?.primaryWindow else { return 0 }
         return window.remainingPercent / 100
     }
 
     private var percentText: String {
-        guard !isManualExpired, let window = snapshot?.primaryWindow else { return "--%" }
+        guard let window = snapshot?.primaryWindow else { return "--%" }
         return "\(Int(window.remainingPercent.rounded()))%"
     }
 
     private var barColor: Color {
-        if isManualExpired { return .secondary }
-        return statusColor(remainingPercent: snapshot?.primaryWindow?.remainingPercent, tint: tint)
+        statusColor(remainingPercent: snapshot?.primaryWindow?.remainingPercent, tint: tint)
     }
 
     private var isUnlimited: Bool {

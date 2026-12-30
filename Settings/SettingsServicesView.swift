@@ -1039,31 +1039,29 @@ private struct ServiceRowView: View {
 
             // 菜单栏、弹出面板、悬浮窗、额度页与统计页展示位按钮（等宽对齐列头）
             HStack(spacing: ServiceRowMetrics.destinationItemGap) {
-                if entry.isOnlineOnlyPaused {
+                if entry.isEffectiveLocalOnly {
                     localOnlyDestinationsPlaceholder
                 } else {
                     destinationToggle(
                         binding: entry.showInMenuBar,
                         label: tr("Menu Bar", "菜单栏"),
                         accessibilityName: tr("Menu Bar", "菜单栏"),
-                        unavailable: entry.isOnlineOnlyPaused || entry.isEffectiveLocalOnly,
-                        unavailableMessage: localOnlyDisplayHelp(entry.isOnlineOnlyPaused)
+                        unavailable: entry.isOnlineOnlyPaused,
+                        unavailableMessage: onlineOnlyPausedHelp
                     )
                     destinationToggle(
                         binding: entry.showInPopover,
                         label: tr("Popover", "弹出面板"),
                         accessibilityName: tr("Popover", "弹出面板"),
-                        unavailable: entry.isOnlineOnlyPaused || entry.isEffectiveLocalOnly,
-                        unavailableMessage: localOnlyDisplayHelp(entry.isOnlineOnlyPaused)
+                        unavailable: entry.isOnlineOnlyPaused,
+                        unavailableMessage: onlineOnlyPausedHelp
                     )
                     destinationToggle(
                         binding: entry.showInFloatingHUD,
                         label: tr("HUD", "悬浮窗"),
                         accessibilityName: tr("Floating HUD", "悬浮窗"),
-                        unavailable: entry.isOnlineOnlyPaused || entry.isEffectiveLocalOnly || !floatingHUDGloballyEnabled,
-                        unavailableMessage: entry.isOnlineOnlyPaused || entry.isEffectiveLocalOnly
-                            ? localOnlyDisplayHelp(entry.isOnlineOnlyPaused)
-                            : floatingDisabledHelp
+                        unavailable: entry.isOnlineOnlyPaused || !floatingHUDGloballyEnabled,
+                        unavailableMessage: entry.isOnlineOnlyPaused ? onlineOnlyPausedHelp : floatingDisabledHelp
                     )
                     destinationToggle(
                         binding: entry.showInQuotaPage,
@@ -1169,14 +1167,6 @@ private struct ServiceRowView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
-        )
-    }
-
-    private func localOnlyDisplayHelp(_ onlineOnlyPaused: Bool) -> String? {
-        if onlineOnlyPaused { return onlineOnlyPausedHelp }
-        return tr(
-            "In Local-only mode, manual quota is shown on the Quota page only. Menu Bar, Popover, and HUD stay hidden.",
-            "纯本地模式下手动额度仅在「额度页」展示，菜单栏、弹出面板和悬浮窗暂不显示。"
         )
     }
 

@@ -280,11 +280,6 @@ final class SettingsStore {
     // 运行时 Command Code 账号可用性，由 AppState 的账号检测同步，不持久化。
     var commandCodeAccountDetected: Bool = true
 
-    // 手动填入额度弹窗的数值口径偏好（剩余 % / 已用 %），默认剩余 %。
-    var manualQuotaInputMode: ManualQuotaInputMode {
-        didSet { defaults.set(manualQuotaInputMode.rawValue, forKey: Keys.manualQuotaInputMode) }
-    }
-
     // Command Code 凭据来源偏好
     var commandCodeCredentialPreference: CommandCodeCredentialPreference {
         didSet { defaults.set(commandCodeCredentialPreference.rawValue, forKey: Keys.commandCodeCredentialPreference) }
@@ -599,8 +594,6 @@ final class SettingsStore {
         commandCodeCredentialPreference = CommandCodeCredentialPreference(rawValue: ccpRaw) ?? .automatic
         let ogpRaw = defaults.string(forKey: Keys.opencodeGoCredentialPreference) ?? OpenCodeGoCredentialPreference.automatic.rawValue
         opencodeGoCredentialPreference = OpenCodeGoCredentialPreference(rawValue: ogpRaw) ?? .automatic
-        let mqmRaw = defaults.string(forKey: Keys.manualQuotaInputMode) ?? ManualQuotaInputMode.remaining.rawValue
-        manualQuotaInputMode = ManualQuotaInputMode(rawValue: mqmRaw) ?? .remaining
         Self.reconcileServiceSwitches(
             providers: &providerDisplaySettings,
             usage: &usageServiceVisibility,
@@ -844,23 +837,21 @@ final class SettingsStore {
         localOnlyMode || isProviderLocalOnly(app)
     }
 
-    /// 主窗口额度页是否展示该服务：总开关开着、服务提供额度周期、额度页展示位开着。
-    /// 纯本地模式不查询在线额度，但「额度页」开关照常生效，页面内展示手动填入的数据。
+    /// 主窗口额度页是否展示该服务：总开关开着、未处于纯本地模式、服务提供额度周期、且额度页展示位开着。
     func effectiveQuotaPageVisibility(for app: QuotaApp) -> Bool {
-        isProviderEnabled(app) && QuotaProviderDescriptor.supportsQuotaPage(app) && isProviderShownInQuotaPage(app)
+        !isEffectiveLocalOnly(for: app) && isProviderEnabled(app) && QuotaProviderDescriptor.supportsQuotaPage(app) && isProviderShownInQuotaPage(app)
     }
 
-    /// 菜单栏 / 弹出面板 / 悬浮窗：纯本地模式下不展示手动额度，仅由「额度页」承载手动数据。
     func effectiveMenuBarVisibility(for app: QuotaApp) -> Bool {
-        isProviderEnabled(app) && !isEffectiveLocalOnly(for: app) && isProviderShownInMenuBar(app)
+        !isEffectiveLocalOnly(for: app) && isProviderEnabled(app) && isProviderShownInMenuBar(app)
     }
 
     func effectivePopoverVisibility(for app: QuotaApp) -> Bool {
-        isProviderEnabled(app) && !isEffectiveLocalOnly(for: app) && isProviderShownInPopover(app)
+        !isEffectiveLocalOnly(for: app) && isProviderEnabled(app) && isProviderShownInPopover(app)
     }
 
     func effectiveFloatingVisibility(for app: QuotaApp) -> Bool {
-        isProviderEnabled(app) && !isEffectiveLocalOnly(for: app) && isProviderShownInFloatingHUD(app)
+        !isEffectiveLocalOnly(for: app) && isProviderEnabled(app) && isProviderShownInFloatingHUD(app)
     }
 
     /// 桌面悬浮窗当前是否有可展示的在线 Agent。
@@ -1165,6 +1156,5 @@ final class SettingsStore {
         static let floatingFrameH = "ccbar.settings.floatingFrame.h"
         static let commandCodeCredentialPreference = "ccbar.settings.commandCodeCredentialPreference"
         static let opencodeGoCredentialPreference = "ccbar.settings.opencodeGoCredentialPreference"
-        static let manualQuotaInputMode = "ccbar.settings.manualQuotaInputMode"
     }
 }

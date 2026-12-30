@@ -1009,7 +1009,6 @@ enum QuotaCycleStore {
             case .cliFallback: return 3
             case .local: return 2
             case .cache: return 1
-            case .manual: return 0
             }
         }
         return rank(incoming) >= rank(current) ? incoming : current

@@ -176,10 +176,6 @@ final class UsageService {
     let aggregator = UsageAggregator()
     let conversationAggregator = ConversationAggregator()
     let cycleAggregator = CycleUsageAggregator()
-    /// 手动额度模式的内存周期聚合器：按逐条 `UsageEntry.timestamp` 精确切分，绝不写入磁盘快照。
-    private let manualCycleAggregator = CycleUsageAggregator()
-    private(set) var manualCycleRevision: UInt64 = 0
-    private(set) var isManualCycleRebuilding = false
     let antigravityBridge: AntigravityBridgeUsage
     private(set) var isScanning = false
     private(set) var isCycleRebuilding = false
@@ -264,10 +260,6 @@ final class UsageService {
     /// 之后到达的请求归入下一批；同一批只重扫一次日志。
     private var pendingCycleRebuildReasons: [String] = []
     private var cycleRebuildRequestTask: Task<Void, Never>?
-    private var manualCycleRebuildQueued = false
-    private var manualCycleRebuildTask: Task<Void, Never>?
-    private var loadedManualCycleIDs: Set<String> = []
-    private var loadedManualSourceApps: Set<UsageApp> = []
     /// 存在窗口之外、受限重建补不回的周期用量缺口。设置页据此提示用户手动重算；
     /// 手动「重新计算用量」成功后清除。
     private(set) var cycleUsageNeedsManualRecalculation = false
@@ -363,16 +355,13 @@ final class UsageService {
     private var cachedScanState: ScanState?
 
     var hasActiveOperationsForTermination: Bool {
-        isScanning || isCycleRebuilding || isManualCycleRebuilding || isRefreshingPricingCatalog
+        isScanning || isCycleRebuilding || isRefreshingPricingCatalog
             || isRefreshingCursorRemoteUsage || isPersistingForTermination
     }
 
     func suspendForTermination() {
         suspendedForTermination = true
         scanQueued = false
-        manualCycleRebuildQueued = false
-        manualCycleRebuildTask?.cancel()
-        manualCycleRebuildTask = nil
     }
 
     func resumeAfterCancelledTermination() {
@@ -965,13 +954,7 @@ final class UsageService {
             return
         }
         isScanning = true
-        defer {
-            isScanning = false
-            if manualCycleRebuildQueued, !suspendedForTermination, !isPersistingForTermination {
-                manualCycleRebuildQueued = false
-                requestManualCycleRebuild()
-            }
-        }
+        defer { isScanning = false }
 
         if storeWriteDisabled { return }
         repeat {
@@ -2660,12 +2643,6 @@ final class UsageService {
                 buckets: dshRollup.conversationBuckets
             )
         }
-        syncManualCyclesAfterScan(
-            cycleEntries: cycleEntries,
-            opencode: opencode,
-            antigravity: antigravity,
-            dshUpdate: canCommitDsh ? dshUpdate : nil
-        )
 
         let buckets = aggregator.snapshotLocal()
         let usageKeys = pricingUsageKeys(from: buckets)
@@ -2789,18 +2766,16 @@ final class UsageService {
     private func applyDshCycleUpdate(
         _ update: DshContributionStore.Update,
         cycles: [QuotaCycleRecord],
-        accountSegments: [QuotaCycleAccountSegment],
-        into target: CycleUsageAggregator? = nil
+        accountSegments: [QuotaCycleAccountSegment]
     ) -> Bool {
         guard !cycles.isEmpty else { return false }
-        let aggregator = target ?? cycleAggregator
         let replacedKeys = Set(update.replacedSessionIDs.map { "dsh:\($0)" })
-        let appended = aggregator.ingest(
+        let appended = cycleAggregator.ingest(
             entries: update.entries.filter { !replacedKeys.contains($0.conversationKey) },
             cycles: cycles,
             accountSegments: accountSegments
         )
-        let replaced = aggregator.replaceConversations(
+        let replaced = cycleAggregator.replaceConversations(
             app: .dsh,
             conversationKeys: replacedKeys,
             entries: update.entries,
@@ -2808,295 +2783,6 @@ final class UsageService {
             accountSegments: accountSegments
         )
         return appended || replaced
-    }
-
-    // MARK: - 手动额度内存周期统计（不落盘）
-
-    /// 按手动周期目标服务和当前启用的额外 Agent 订阅来源计算需要扫描的本地日志源。
-    nonisolated static func manualCycleSourceApps(
-        cycles: [QuotaCycleRecord],
-        otherAgentSourcesByApp: [UsageApp: Set<UsageApp>],
-        localUsageApps: Set<UsageApp>,
-        isDshHistoryFrozen: Bool
-    ) -> Set<UsageApp> {
-        var required = Set<UsageApp>()
-        for cycle in cycles {
-            required.insert(cycle.app)
-            if let external = otherAgentSourcesByApp[cycle.app] {
-                required.formUnion(external)
-            }
-        }
-        return required
-            .intersection(localUsageApps)
-            .subtracting(isDshHistoryFrozen ? [.dsh] : [])
-    }
-
-    /// 检查当前内存聚合器是否已覆盖给定手动周期及日志来源。
-    func hasLoadedManualCycles(for cycles: [QuotaCycleRecord], requiredApps: Set<UsageApp>) -> Bool {
-        let cycleIDs = Set(cycles.map(\.id))
-        guard !cycleIDs.isEmpty else { return true }
-        return loadedManualCycleIDs == cycleIDs && loadedManualSourceApps.isSuperset(of: requiredApps)
-    }
-
-    /// 供额度页手动卡片读取：依赖 `manualCycleRevision` 触发视图更新，按逐条请求时间戳精确切分。
-    func manualCycleSummaries(
-        kind: QuotaLimitKind,
-        app: UsageApp?,
-        now: Date = Date()
-    ) -> [CycleUsageSummary] {
-        _ = manualCycleRevision
-        guard let appState else { return [] }
-        let manualCycles = appState.manualCycleRecords()
-            .filter { $0.limitKind == kind && (app == nil || $0.app == app) }
-        guard !manualCycles.isEmpty else { return [] }
-        let segments = ManualQuotaProviderEntry.manualAccountSegments(for: manualCycles)
-        let bridgeBuckets: [CycleUsageBucket] = (app == nil || app == .antigravity)
-            ? antigravityBridge.cycleBuckets(
-                cycles: manualCycles,
-                kind: kind,
-                accountSegments: segments
-            )
-            : []
-        return manualCycleAggregator.summaries(
-            cycles: manualCycles,
-            kind: kind,
-            app: app,
-            otherAgentSourcesByApp: SettingsStore.shared.enabledCycleSubscriptionSourcesByApp,
-            bridgeBuckets: bridgeBuckets,
-            bridgeCoverageStart: antigravityBridge.coverageStart,
-            antigravityHasIndependentCarbonQuota: appState.quotaSnapshot(for: .antigravity)?
-                .hasIndependentAntigravityCarbonQuota ?? false,
-            now: now
-        )
-    }
-
-    /// 合并短时间内的手动额度修改 / 设置切换请求，触发一次内存周期重算。
-    func requestManualCycleRebuild() {
-        guard !AppRuntime.isRunningUnitTests else { return }
-        guard !suspendedForTermination, !isPersistingForTermination else { return }
-        if isManualCycleRebuilding {
-            manualCycleRebuildQueued = true
-            return
-        }
-        manualCycleRebuildTask?.cancel()
-        manualCycleRebuildTask = Task { [weak self] in
-            await self?.rebuildManualCycleUsage()
-        }
-    }
-
-    /// 从本机日志按逐条 `UsageEntry.timestamp` 重算手动额度周期用量，仅驻留内存、绝不写入磁盘。
-    func rebuildManualCycleUsage() async {
-        guard !AppRuntime.isRunningUnitTests else { return }
-        guard !suspendedForTermination, !isPersistingForTermination else { return }
-        guard let appState else { return }
-        let initialCycles = appState.manualCycleRecords()
-        if initialCycles.isEmpty {
-            clearManualCycleAggregateIfNeeded()
-            return
-        }
-        if isManualCycleRebuilding {
-            manualCycleRebuildQueued = true
-            return
-        }
-        while isScanning || isCycleRebuilding {
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !suspendedForTermination, !isPersistingForTermination else { return }
-        }
-        guard !Task.isCancelled else { return }
-
-        isManualCycleRebuilding = true
-        isScanning = true
-        defer {
-            isManualCycleRebuilding = false
-            isScanning = false
-            manualCycleRebuildTask = nil
-            if manualCycleRebuildQueued, !suspendedForTermination, !isPersistingForTermination {
-                manualCycleRebuildQueued = false
-                requestManualCycleRebuild()
-            } else if scanQueued, !suspendedForTermination, !isPersistingForTermination {
-                Task { await scanNow() }
-            }
-        }
-
-        let cycles = appState.manualCycleRecords()
-        if cycles.isEmpty {
-            clearManualCycleAggregateIfNeeded()
-            return
-        }
-        let sourceApps = Self.manualCycleSourceApps(
-            cycles: cycles,
-            otherAgentSourcesByApp: SettingsStore.shared.enabledCycleSubscriptionSourcesByApp,
-            localUsageApps: localUsageApps(),
-            isDshHistoryFrozen: isDshHistoryFrozen
-        )
-        let cycleIDs = Set(cycles.map(\.id))
-        guard !sourceApps.isEmpty else {
-            manualCycleAggregator.rebuild(exactEntries: [], cycles: [], accountSegments: [])
-            loadedManualCycleIDs = cycleIDs
-            loadedManualSourceApps = []
-            manualCycleRevision &+= 1
-            return
-        }
-
-        let dateFrom = cycles.map(\.startAt).min() ?? Date()
-        let claudeRoot = roots.claudeRoot
-        let magpieUsageURL = roots.magpieUsageURL
-        let codexRoots = roots.codexRoots
-        let piRoot = roots.piRoot
-        let opencodeDatabaseURL = roots.opencodeDatabaseURL
-        let dshRoots = roots.dshRoots
-        let antigravityRoots = roots.antigravityRoots
-
-        async let claudeTask: ClaudeJSONLScanner.Result? = Self.scanIfEnabled(.claude, in: sourceApps, skipped: nil) {
-            ClaudeJSONLScanner.scan(
-                previous: [:],
-                seenMessageIds: [],
-                knownIDs: [],
-                root: claudeRoot,
-                conversationIndex: ConversationTitleIndex.ClaudeIndex(titles: [:], projects: [:]),
-                magpieUsageURL: magpieUsageURL,
-                minimumMtime: dateFrom
-            )
-        }
-        async let piTask: PiJSONLScanner.Result? = Self.scanIfEnabled(.pi, in: sourceApps, skipped: nil) {
-            PiJSONLScanner.scan(
-                previous: [:],
-                seenEntryIds: [],
-                knownIDs: [],
-                root: piRoot,
-                minimumMtime: dateFrom
-            )
-        }
-        async let opencodeTask: OpencodeScanner.Result? = Self.scanIfEnabled(.opencode, in: sourceApps, skipped: nil) {
-            OpencodeScanner.scan(
-                previous: nil,
-                databaseURL: opencodeDatabaseURL
-            )
-        }
-        async let dshTask: DshSessionScanner.Result? = Self.scanIfEnabled(.dsh, in: sourceApps, skipped: nil) {
-            DshSessionScanner.scan(previous: [:], roots: dshRoots, minimumMtime: dateFrom)
-        }
-        async let antigravityTask: AntigravityScanner.Result? = Self.scanIfEnabled(.antigravity, in: sourceApps, skipped: nil) {
-            AntigravityScanner.scan(previous: nil, roots: antigravityRoots)
-        }
-        async let codexTask: CodexJSONLScanner.Result? = Self.scanIfEnabled(.codex, in: sourceApps, skipped: nil) {
-            await CodexJSONLScanner.scan(
-                previous: [:],
-                seenTokenIds: [],
-                knownIDs: [],
-                roots: codexRoots,
-                indexedTitles: [:],
-                minimumMtime: dateFrom,
-                magpieUsageURL: magpieUsageURL
-            )
-        }
-
-        let claude = await claudeTask
-        var codex = await codexTask
-        if usesLegacyCodexModels { codex = codex.map(Self.legacyCodexResult) }
-        let pi = await piTask
-        let opencode = await opencodeTask
-        let dsh = await dshTask
-        let antigravity = await antigravityTask
-        guard !Task.isCancelled else { return }
-
-        // 扫描期间用户可能又改了手动额度或订阅来源，周期集合不一致就重新排队扫描。
-        let latestCycles = appState.manualCycleRecords()
-        let latestCycleIDs = Set(latestCycles.map(\.id))
-        let latestSourceApps = Self.manualCycleSourceApps(
-            cycles: latestCycles,
-            otherAgentSourcesByApp: SettingsStore.shared.enabledCycleSubscriptionSourcesByApp,
-            localUsageApps: localUsageApps(),
-            isDshHistoryFrozen: isDshHistoryFrozen
-        )
-        if latestCycleIDs != cycleIDs || !sourceApps.isSuperset(of: latestSourceApps) {
-            manualCycleRebuildQueued = true
-            return
-        }
-
-        let entries = [claude?.entries, codex?.entries, pi?.entries, opencode?.entries, dsh?.entries,
-                       antigravity?.entries]
-            .compactMap { $0 }.flatMap { $0 }
-        let segments = ManualQuotaProviderEntry.manualAccountSegments(for: latestCycles)
-        manualCycleAggregator.rebuild(
-            exactEntries: entries,
-            cycles: latestCycles,
-            accountSegments: segments
-        )
-        loadedManualCycleIDs = latestCycleIDs
-        loadedManualSourceApps = latestSourceApps
-        manualCycleRevision &+= 1
-        AppLog.info(.usage, "manual cycle usage rebuilt cycles=\(latestCycles.count) entries=\(entries.count) apps=\(latestSourceApps.count)")
-    }
-
-    private func clearManualCycleAggregateIfNeeded() {
-        let hadData = !loadedManualCycleIDs.isEmpty || !manualCycleAggregator.snapshot().isEmpty
-        loadedManualCycleIDs = []
-        loadedManualSourceApps = []
-        if hadData {
-            manualCycleAggregator.rebuild(exactEntries: [], cycles: [], accountSegments: [])
-            manualCycleRevision &+= 1
-        }
-    }
-
-    /// 常规扫描结束后同步更新手动额度内存周期：已加载覆盖则按新条目增量合并，否则排一次内存重算。
-    private func syncManualCyclesAfterScan(
-        cycleEntries: [UsageEntry],
-        opencode: OpencodeScanner.Result,
-        antigravity: AntigravityScanner.Result,
-        dshUpdate: DshContributionStore.Update?
-    ) {
-        guard let appState else { return }
-        let manualCycles = appState.manualCycleRecords()
-        if manualCycles.isEmpty {
-            clearManualCycleAggregateIfNeeded()
-            return
-        }
-        let requiredApps = Self.manualCycleSourceApps(
-            cycles: manualCycles,
-            otherAgentSourcesByApp: SettingsStore.shared.enabledCycleSubscriptionSourcesByApp,
-            localUsageApps: localUsageApps(),
-            isDshHistoryFrozen: isDshHistoryFrozen
-        )
-        guard hasLoadedManualCycles(for: manualCycles, requiredApps: requiredApps) else {
-            manualCycleRebuildQueued = true
-            return
-        }
-        let segments = ManualQuotaProviderEntry.manualAccountSegments(for: manualCycles)
-        var changed = manualCycleAggregator.ingest(
-            entries: cycleEntries,
-            cycles: manualCycles,
-            accountSegments: segments
-        )
-        if opencode.isComplete, manualCycleAggregator.replaceConversations(
-            app: .opencode,
-            conversationKeys: Set(opencode.refreshedSessionIDs.map { "opencode:\($0)" }),
-            entries: opencode.entries,
-            cycles: manualCycles,
-            accountSegments: segments
-        ) {
-            changed = true
-        }
-        if antigravity.isComplete, manualCycleAggregator.replaceConversations(
-            app: .antigravity,
-            conversationKeys: Set(antigravity.refreshedConversationIDs.map { "antigravity:\($0)" }),
-            entries: antigravity.entries,
-            cycles: manualCycles,
-            accountSegments: segments
-        ) {
-            changed = true
-        }
-        if let dshUpdate, applyDshCycleUpdate(
-            dshUpdate,
-            cycles: manualCycles,
-            accountSegments: segments,
-            into: manualCycleAggregator
-        ) {
-            changed = true
-        }
-        if changed {
-            manualCycleRevision &+= 1
-        }
     }
 
     // MARK: - 提交与回滚
