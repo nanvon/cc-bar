@@ -64,19 +64,34 @@ nonisolated enum AntigravityQuotaClient {
         await CLIQuery.shared.fetch(sessionKey: sessionKey, force: force)
     }
 
+    static func clearTransientCooldownOnWake() async {
+        await CLIQuery.shared.clearTransientCooldownOnWake()
+    }
+
     // MARK: - CLI 查询（仅调用官方 agy）
 
     actor CLIQuery {
         static let shared = CLIQuery()
-        private var failedSession: String?
-        private var failedAt: Date?
+        private static let legacySignedOutDefaultsKey = "antigravityCLISignedOutTokenSignatureV1"
+        private static let rateLimitCooldown: TimeInterval = 10 * 60
+
+        private var trackedSignature: String?
+        private var transientFailureCount: Int = 0
+        private var transientRetryAfter: Date?
         private var lastError: QuotaError = .transport("Antigravity CLI quota unavailable")
 
-        private static let signedOutDefaultsKey = "antigravityCLISignedOutTokenSignatureV1"
-        /// 确认 agy 登录失效时其凭据（钥匙串或文件）的签名。凭据变化后才再调用 agy；持久化，重启后不再试。
+        /// 有效未过期凭据首次遇到登录类错误时先记待确认，连续两次才升级为明确已登出，避免单次瞬断误报。
+        private var unconfirmedAuthFailureSignature: String?
+        /// 确认登录失效后仅进入有限退避冷却（15/30/60 分钟），不持久化永久锁死；凭据变化或手动刷新立即重检。
         private var signedOutSignature: String?
+        private var signedOutConfirmCount: Int = 0
+        private var signedOutRetryAfter: Date?
+
+        /// 单飞任务：防止 actor 重入期间并发拉起多个 `agy` 子进程。
+        private var inFlightTask: Task<CLIResult, Never>?
 
         private let defaults: UserDefaults
+        private let nowHandler: @Sendable () -> Date
         private let loadCLITokenHandler: @Sendable () async -> AntigravityCredentials.CLITokenLoad
         private let cliExecutableHandler: @Sendable () -> URL?
         private let proxyEnvironmentHandler: @Sendable () -> [String: String]?
@@ -85,6 +100,7 @@ nonisolated enum AntigravityQuotaClient {
 
         init(
             defaults: UserDefaults = .standard,
+            now: @escaping @Sendable () -> Date = { Date() },
             loadCLIToken: @escaping @Sendable () async -> AntigravityCredentials.CLITokenLoad = {
                 await Task.detached(priority: .utility) { AntigravityCredentials.loadCLIToken() }.value
             },
@@ -100,7 +116,9 @@ nonisolated enum AntigravityQuotaClient {
             }
         ) {
             self.defaults = defaults
-            self.signedOutSignature = defaults.string(forKey: Self.signedOutDefaultsKey)
+            self.nowHandler = now
+            // 清理旧版本遗留的永久登出锁，避免升级或重启后凭据有效仍被永久跳过。
+            defaults.removeObject(forKey: Self.legacySignedOutDefaultsKey)
             self.loadCLITokenHandler = loadCLIToken
             self.cliExecutableHandler = cliExecutable
             self.proxyEnvironmentHandler = proxyEnvironment
@@ -108,9 +126,15 @@ nonisolated enum AntigravityQuotaClient {
             self.loginStatusHandler = loginStatus
         }
 
+        func clearTransientCooldownOnWake() {
+            if !lastError.isRateLimited {
+                transientRetryAfter = nil
+            }
+        }
+
         func fetch(sessionKey: String, force: Bool) async -> CLIResult {
-            if !force, failedSession == sessionKey, let failedAt, Date().timeIntervalSince(failedAt) < 15 * 60 {
-                return .failure(lastError)
+            if let existing = inFlightTask {
+                return await existing.value
             }
             guard let executable = cliExecutableHandler() else {
                 return .cliMissing
@@ -119,73 +143,168 @@ nonisolated enum AntigravityQuotaClient {
             guard let environment = proxyEnvironmentHandler() else {
                 return .failure(.network(.proxyUnavailable))
             }
-            // 仅在存在钥匙串 / CLI 登录态时调用 agy，防止未登录时唤醒浏览器登录页。
+            // 仅在存在钥匙串 / CLI 登录态时调用 agy，防止未登录时白跑子进程。
             let token: AntigravityCredentials.CLIToken
             switch await loadCLITokenHandler() {
             case .found(let found):
                 token = found
             case .missing:
+                resetState()
+                trackedSignature = nil
                 return .signedOut
             case .unreadable(let error):
-                recordFailure(error, sessionKey: sessionKey, detail: "keychain read failed")
+                let now = nowHandler()
+                if !force, let retryAfter = transientRetryAfter, now < retryAfter {
+                    return .failure(lastError)
+                }
+                recordTransientFailure(error, now: now, detail: "keychain read failed")
                 return .failure(error)
             }
-            if !force, token.signature == signedOutSignature {
-                return .signedOut
+
+            if let existing = inFlightTask {
+                return await existing.value
             }
-            if token.refreshToken == nil, !token.isValid {
-                markSignedOut(token.signature)
+
+            let now = nowHandler()
+            if trackedSignature != token.signature {
+                trackedSignature = token.signature
+                resetState()
+            }
+
+            if token.refreshToken == nil, !token.isValid(at: now) {
                 return .signedOut
             }
 
+            if !force {
+                if signedOutSignature == token.signature,
+                   let retryAfter = signedOutRetryAfter,
+                   now < retryAfter
+                {
+                    return .signedOut
+                }
+                if let retryAfter = transientRetryAfter, now < retryAfter {
+                    return .failure(lastError)
+                }
+            }
+
+            let task = Task<CLIResult, Never> {
+                await self.executeSandboxedQuery(
+                    executable: executable,
+                    environment: environment,
+                    token: token
+                )
+            }
+            inFlightTask = task
+            defer { inFlightTask = nil }
+            return await task.value
+        }
+
+        private func executeSandboxedQuery(
+            executable: URL,
+            environment: [String: String],
+            token: AntigravityCredentials.CLIToken
+        ) async -> CLIResult {
             // 先用 `agy login --status` 确认登录态；明确未登录就不再跑 `/usage`。
             let statusHandler = loginStatusHandler
             let status = await Task.detached(priority: .utility) {
                 statusHandler(executable, environment)
             }.value
             if status == .signedOut {
-                markSignedOut(token.signature)
-                return .signedOut
+                return handleAuthFailure(
+                    token: token,
+                    now: nowHandler(),
+                    detail: "login --status reported signed out"
+                )
             }
 
             let handler = runCLIHandler
             let run = await Task.detached(priority: .utility) {
                 handler(executable, environment)
             }.value
-            let result = AntigravityQuotaClient.evaluateCLIRun(run)
+            let completedAt = nowHandler()
+            let result = AntigravityQuotaClient.evaluateCLIRun(run, fetchedAt: completedAt)
             switch result {
             case .success(let snapshot):
-                failedSession = nil
-                failedAt = nil
-                if signedOutSignature != nil {
-                    signedOutSignature = nil
-                    defaults.removeObject(forKey: Self.signedOutDefaultsKey)
-                }
+                resetState()
+                defaults.removeObject(forKey: Self.legacySignedOutDefaultsKey)
                 return .success(snapshot)
             case .failure(let error):
                 if case .antigravitySignedOut = error {
-                    markSignedOut(token.signature)
-                    return .signedOut
+                    return handleAuthFailure(
+                        token: token,
+                        now: completedAt,
+                        detail: AntigravityQuotaClient.describe(run)
+                    )
                 }
-                // 超时、429、网络瞬断等非登录错误哪怕遇到 access_token 暂过期也不能误判为已登出，否则会锁死 agy。
-                recordFailure(error, sessionKey: sessionKey, detail: AntigravityQuotaClient.describe(run))
+                // 超时、429、网络瞬断、非 SUCCESS 错误等均不判登出，走有限退避自动恢复。
+                unconfirmedAuthFailureSignature = nil
+                recordTransientFailure(error, now: completedAt, detail: AntigravityQuotaClient.describe(run))
                 return .failure(error)
             }
         }
 
-        private func recordFailure(_ error: QuotaError, sessionKey: String, detail: String? = nil) {
-            failedSession = sessionKey
-            failedAt = Date()
+        private func handleAuthFailure(
+            token: AntigravityCredentials.CLIToken,
+            now: Date,
+            detail: String
+        ) -> CLIResult {
+            // 本地仍持有未过期 access_token 且尚未确认登出时，单次登录类报错可能是唤醒 / Keychain / 服务端瞬断；
+            // 先按临时失败短退避复检，连续两次仍报登录失效再确认登出并提醒用户。
+            if token.isValid(at: now),
+               signedOutSignature != token.signature,
+               unconfirmedAuthFailureSignature != token.signature
+            {
+                unconfirmedAuthFailureSignature = token.signature
+                let error = QuotaError.transport("Antigravity CLI authentication check failed")
+                recordTransientFailure(error, now: now, detail: "unconfirmed auth failure: \(detail)")
+                return .failure(error)
+            }
+            markSignedOut(token.signature, now: now, detail: detail)
+            return .signedOut
+        }
+
+        private func recordTransientFailure(_ error: QuotaError, now: Date, detail: String? = nil) {
             lastError = error
+            if error.isRateLimited {
+                transientRetryAfter = now.addingTimeInterval(Self.rateLimitCooldown)
+            } else {
+                transientFailureCount += 1
+                let cooldown = QuotaRefreshPolicy.failureCooldown(
+                    for: .antigravity,
+                    consecutiveFailures: transientFailureCount,
+                    error: error
+                ) ?? (2 * 60)
+                transientRetryAfter = now.addingTimeInterval(cooldown)
+            }
             var message = "antigravity CLI fetch failed: \(Redact.message(error.description))"
             if let detail, !detail.isEmpty { message += " (\(detail))" }
             AppLog.warn(.quota, message)
         }
 
-        private func markSignedOut(_ signature: String) {
+        private func markSignedOut(_ signature: String, now: Date, detail: String? = nil) {
+            unconfirmedAuthFailureSignature = nil
+            transientFailureCount = 0
+            transientRetryAfter = nil
             signedOutSignature = signature
-            defaults.set(signature, forKey: Self.signedOutDefaultsKey)
-            AppLog.info(.credentials, "antigravity CLI signed out; agy skipped until its credential changes")
+            signedOutConfirmCount += 1
+            let cooldown = QuotaRefreshPolicy.failureCooldown(
+                for: .antigravity,
+                consecutiveFailures: signedOutConfirmCount,
+                error: .antigravitySignedOut
+            ) ?? (15 * 60)
+            signedOutRetryAfter = now.addingTimeInterval(cooldown)
+            var message = "antigravity CLI signed out; backing off \(Int(cooldown))s until retry or credential change"
+            if let detail, !detail.isEmpty { message += " (\(detail))" }
+            AppLog.info(.credentials, message)
+        }
+
+        private func resetState() {
+            transientFailureCount = 0
+            transientRetryAfter = nil
+            unconfirmedAuthFailureSignature = nil
+            signedOutSignature = nil
+            signedOutConfirmCount = 0
+            signedOutRetryAfter = nil
         }
     }
 
@@ -212,41 +331,123 @@ nonisolated enum AntigravityQuotaClient {
         let stderrText = run.errorData.flatMap { String(data: $0, encoding: .utf8) }?.lowercased() ?? ""
         if let data = run.data,
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if root["status"] as? String != "SUCCESS" {
-                let errText = (root["error"] as? String)
-                    ?? ((root["error"] as? [String: Any])?["message"] as? String)
-                    ?? ""
-                let message = ((root["response"] as? String ?? "") + " " + errText + " " + stderrText).lowercased()
-                if isRateLimitText(message) {
-                    return .failure(.http(429, "Antigravity CLI quota is rate limited"))
+            if root["status"] as? String == "SUCCESS" {
+                if let snapshot = parseCLI(root: root, fetchedAt: fetchedAt) {
+                    return .success(snapshot)
                 }
-                if isAuthFailureText(message) {
-                    return .failure(.antigravitySignedOut)
+                if run.exitStatus == 0, !run.timedOut, run.drained {
+                    return .failure(.decode("Antigravity CLI quota unavailable"))
                 }
+                return .failure(.transport("Antigravity CLI quota unavailable"))
             }
-            if let snapshot = parseCLI(root: root, fetchedAt: fetchedAt) {
-                return .success(snapshot)
-            }
-            return .failure(.decode("Antigravity CLI quota unavailable"))
+            let errDict = root["error"] as? [String: Any]
+            let errText = (root["error"] as? String)
+                ?? (errDict?["message"] as? String)
+                ?? ""
+            let errCode = (errDict?["status"] as? String)
+                ?? (errDict?["code"].map { "\($0)" })
+                ?? ""
+            let topMessage = root["message"] as? String ?? ""
+            let message = [
+                root["response"] as? String ?? "",
+                errText,
+                errCode,
+                topMessage,
+                stderrText,
+            ].joined(separator: " ").lowercased()
+            return .failure(classifyFailureText(message, timedOut: run.timedOut))
         }
         let stdoutText = run.data.flatMap { String(data: $0, encoding: .utf8) }?.lowercased() ?? ""
         let combined = stdoutText + " " + stderrText
-        if isRateLimitText(combined) {
-            return .failure(.http(429, "Antigravity CLI quota is rate limited"))
+        return .failure(classifyFailureText(combined, timedOut: run.timedOut))
+    }
+
+    private static func classifyFailureText(_ text: String, timedOut: Bool) -> QuotaError {
+        if isRateLimitText(text) {
+            return .http(429, "Antigravity CLI quota is rate limited")
         }
-        if isAuthFailureText(combined) {
-            return .failure(.antigravitySignedOut)
+        if isInterceptedHTML(text) {
+            return .transport("Antigravity CLI quota blocked by proxy")
         }
-        return .failure(.transport("Antigravity CLI quota unavailable"))
+        if let networkKind = classifyNetworkFailure(text) {
+            return .network(networkKind)
+        }
+        if timedOut {
+            return .transport("Antigravity CLI timed out")
+        }
+        if isAuthFailureText(text) {
+            return .antigravitySignedOut
+        }
+        return .transport("Antigravity CLI quota unavailable")
     }
 
     private static func isRateLimitText(_ text: String) -> Bool {
-        ["429", "rate limit", "rate_limit", "resource_exhausted", "too many requests"].contains(where: text.contains)
+        [
+            "rate limit", "rate_limit", "resource_exhausted", "too many requests",
+            "http 429", "http/1.1 429", "http/2 429", "status 429", "status: 429",
+            "status code 429", "status_code: 429", "code 429", "code: 429",
+            "429 too many", "429 resource_exhausted", "error 429", "(429)", "[429]",
+        ].contains(where: text.contains)
+    }
+
+    private static func isInterceptedHTML(_ text: String) -> Bool {
+        text.contains("<html") || text.contains("<!doctype")
+    }
+
+    private static func classifyNetworkFailure(_ text: String) -> NetworkFailureKind? {
+        if ["not connected to internet", "network is unreachable", "no route to host", "network is down"]
+            .contains(where: text.contains) {
+            return .offline
+        }
+        if ["x509:", "tls handshake", "certificate signed by unknown authority", "certificate has expired",
+            "certificate is not valid", "ssl handshake"].contains(where: text.contains) {
+            return .tls
+        }
+        if ["context deadline exceeded", "i/o timeout", "client.timeout", "operation timed out",
+            "connection timed out", "request timed out"].contains(where: text.contains) {
+            return .timedOut
+        }
+        if ["connection refused", "connection reset", "no such host", "dial tcp", "proxyconnect",
+            "bad gateway", "unexpected eof", "broken pipe", "cannot connect",
+            "network connection was lost", "dns lookup failed", "socks connect"].contains(where: text.contains) {
+            return .cannotConnect
+        }
+        return nil
     }
 
     private static func isAuthFailureText(_ text: String) -> Bool {
-        ["401", "unauthenticated", "invalid_grant", "not logged in", "login required", "sign in", "re-authenticate", "reauthenticate"]
-            .contains(where: text.contains)
+        guard !isInterceptedHTML(text) else { return false }
+        return [
+            "unauthenticated", "invalid_grant", "not logged in", "not signed in",
+            "signed out", "logged out", "not authenticated", "login required",
+            "authentication required", "please sign in", "please log in", "sign in again",
+            "re-authenticate", "reauthenticate", "token has been expired or revoked",
+            "oauth token revoked",
+            "http 401", "http/1.1 401", "http/2 401", "status 401", "status: 401",
+            "status code 401", "status_code: 401", "code 401", "code: 401",
+            "401 unauthorized", "401 unauthenticated", "error 401", "(401)", "[401]",
+        ].contains(where: text.contains)
+    }
+
+    private static func isTransientLoginStatusError(_ text: String) -> Bool {
+        if isRateLimitText(text) || isInterceptedHTML(text) || classifyNetworkFailure(text) != nil {
+            return true
+        }
+        return [
+            "keychain", "errsec", "interaction is not allowed", "permission denied",
+            "operation not permitted", "sandbox", "502", "503", "504",
+            "service unavailable", "temporarily unavailable", "internal server error",
+        ].contains(where: text.contains)
+    }
+
+    private static func isExplicitSignedOutStatusText(_ text: String) -> Bool {
+        [
+            "not signed in", "not logged in", "signed out", "logged out",
+            "not authenticated", "unauthenticated", "login required", "authentication required",
+            "please sign in", "please log in", "sign in again",
+            "no credentials", "no active login", "invalid_grant",
+            "re-authenticate", "reauthenticate",
+        ].contains(where: text.contains)
     }
 
     /// 失败日志用：只描述进程层面发生了什么，不打印 stdout（可能含账号相关内容）。
@@ -278,15 +479,26 @@ nonisolated enum AntigravityQuotaClient {
         ))
     }
 
-    /// 退出码 0 为已登录，1 为未登录（agy 帮助里的约定）。带用法 / 未知参数提示的输出说明 agy 版本不支持该命令，按未知处理。
+    /// 退出码 0 为已登录；退出码 1 仅在输出完整且明确包含未登录语义时判 `.signedOut`。
+    /// 旧版不支持该命令、超时、输出未排空、空输出、钥匙串/网络/代理/5xx 等临时错误一律按 `.unknown` 处理，交由沙箱内 `/usage` 判定。
     static func evaluateLoginStatus(_ run: CLIRun) -> CLILoginStatus {
-        guard !run.timedOut, let exitStatus = run.exitStatus else { return .unknown }
+        guard !run.timedOut, run.drained, let exitStatus = run.exitStatus else { return .unknown }
         if exitStatus == 0 { return .signedIn }
         guard exitStatus == 1 else { return .unknown }
         let text = [run.data, run.errorData].compactMap { $0.flatMap { String(data: $0, encoding: .utf8) } }
-            .joined(separator: " ").lowercased()
-        let unsupported = ["unknown", "usage:", "not defined", "invalid", "unrecognized"].contains(where: text.contains)
-        return unsupported ? .unknown : .signedOut
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !text.isEmpty else { return .unknown }
+        let unsupported = [
+            "unknown command", "unknown flag", "unknown option",
+            "usage:", "not defined", "unrecognized",
+            "invalid flag", "invalid option", "invalid argument", "invalid command",
+        ].contains(where: text.contains)
+        if unsupported || isTransientLoginStatusError(text) {
+            return .unknown
+        }
+        return isExplicitSignedOutStatusText(text) ? .signedOut : .unknown
     }
 
     private static func runSandboxedCLI(

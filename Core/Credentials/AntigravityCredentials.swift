@@ -112,9 +112,13 @@ nonisolated enum AntigravityCredentials {
         var idToken: String?
         var fallbackEmail: String?
 
-        var isValid: Bool {
+        func isValid(at now: Date) -> Bool {
             guard let accessToken, !accessToken.isEmpty else { return false }
-            return !AntigravityCredentials.isExpired(expiryDate: expiryDate)
+            return !AntigravityCredentials.isExpired(expiryDate: expiryDate, now: now)
+        }
+
+        var isValid: Bool {
+            isValid(at: Date())
         }
 
         var account: AntigravityAccount {
@@ -172,6 +176,7 @@ nonisolated enum AntigravityCredentials {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         proc.arguments = ["find-generic-password", "-s", service, "-a", account, "-w"]
+        proc.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         let err = Pipe()
         proc.standardOutput = pipe
@@ -181,12 +186,15 @@ nonisolated enum AntigravityCredentials {
         } catch {
             return .unreadable(.transport("agy keychain read failed: \(error)"))
         }
-        proc.waitUntilExit()
+        pipe.fileHandleForWriting.closeFile()
+        err.fileHandleForWriting.closeFile()
         let out = pipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
         // 44 = errSecItemNotFound
         if proc.terminationStatus == 44 { return .missing }
         guard proc.terminationStatus == 0, !out.isEmpty else {
-            let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            let msg = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return .unreadable(.transport("agy keychain read failed: exit \(proc.terminationStatus) \(msg)"))
         }
@@ -286,9 +294,9 @@ nonisolated enum AntigravityCredentials {
 
     // MARK: - Freshness
 
-    nonisolated static func isExpired(expiryDate: Date?) -> Bool {
+    nonisolated static func isExpired(expiryDate: Date?, now: Date = Date()) -> Bool {
         guard let expiryDate else { return true }
-        return expiryDate.timeIntervalSinceNow < refreshSkew
+        return expiryDate.timeIntervalSince(now) < refreshSkew
     }
 
     // MARK: - Helpers

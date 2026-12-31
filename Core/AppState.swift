@@ -2112,35 +2112,64 @@ final class AppState {
         saveQuotaCache()
     }
 
+    /// 系统睡眠唤醒或解锁恢复可见后，若 Antigravity 处于临时失败冷却（非 429、非已确认登出），
+    /// 解除本轮失败冷却以便尽快自动恢复。
+    func prepareForSystemWake(now: Date = Date()) async {
+        guard QuotaRefreshGate.shouldClearTransientCooldownOnWake(
+            state: refreshState(for: .antigravity),
+            now: now
+        ) else { return }
+        updatePrimaryState(.antigravity) { state in
+            state.refresh.failureCooldownUntil = nil
+        }
+        await AntigravityQuotaClient.clearTransientCooldownOnWake()
+    }
+
     private func loadAntigravity() async {
         guard !SettingsStore.shared.isEffectiveLocalOnly(for: .antigravity) else { return }
         guard beginStateOperation(allowDuringTermination: true) else { return }
         defer { activeStateOperations -= 1 }
         do {
-            var next = try await Task.detached(priority: .utility) {
+            let next = try await Task.detached(priority: .utility) {
                 try AntigravityCredentials.load()
             }.value
-            guard var next else {
+            guard let next else {
                 if antigravityQuota != nil || quotaCache.antigravity != nil { resetAntigravityQuotaState() }
                 antigravityAccount = nil
                 antigravityError = tr("Sign in to Antigravity or agy, then refresh", "请先登录 Antigravity 或 agy，然后刷新")
                 return
             }
-            if antigravityIdentityChanged(previous: antigravityAccount, next: next) {
-                resetAntigravityQuotaState()
-            } else if let prev = antigravityAccount {
-                // 邮箱/plan 靠首次取数回填，重读 jetski 时这些字段为空。
-                // 同一凭据未变则沿用上次回填的身份，避免 UI 抖动 / 误判账号切换。
-                next.email = next.email ?? prev.email
-                next.displayName = next.displayName ?? prev.displayName
-                next.planType = next.planType ?? prev.planType
-            }
-            antigravityAccount = next
-            antigravityError = nil
+            applyAntigravityCredentialReload(next)
         } catch {
             // 钥匙串临时锁定 / 读取被拒时保留已有展示，但阻止用旧登录发请求。
             antigravityError = (error as? QuotaError)?.userMessage ?? "\(error)"
         }
+    }
+
+    func applyAntigravityCredentialReload(_ loaded: AntigravityAccount) {
+        var next = loaded
+        if antigravityIdentityChanged(previous: antigravityAccount, next: next) {
+            resetAntigravityQuotaState()
+        } else if let prev = antigravityAccount {
+            // 邮箱/plan 靠首次取数回填，重读 jetski 时这些字段为空。
+            // 同一凭据未变则沿用上次回填的身份，避免 UI 抖动 / 误判账号切换。
+            next.email = next.email ?? prev.email
+            next.displayName = next.displayName ?? prev.displayName
+            next.planType = next.planType ?? prev.planType
+            let credentialChanged = prev.credentialSignature != next.credentialSignature
+                || prev.accessToken != next.accessToken
+                || prev.refreshToken != next.refreshToken
+            if credentialChanged {
+                // 同一账号重新登录或令牌轮换后，立即解除失败/登出冷却，保留现有快照与 429 退避。
+                updatePrimaryState(.antigravity) { state in
+                    state.refresh.consecutiveFailures = 0
+                    state.refresh.failureCooldownUntil = nil
+                    state.refresh.lastErrorIsSignedOut = false
+                }
+            }
+        }
+        antigravityAccount = next
+        antigravityError = nil
     }
 
     private func antigravityIdentityChanged(previous: AntigravityAccount?, next: AntigravityAccount) -> Bool {
@@ -2546,7 +2575,7 @@ final class AppState {
         let alertSettingsVersion = SettingsStore.shared.quotaAlertRuntimeVersion
         defer { antigravityRefreshState.inFlight = false }
 
-        guard var account = antigravityAccount else {
+        guard let account = antigravityAccount else {
             markQuotaFailure(.antigravity, antigravityError ?? noAccountMessage)
             return
         }
@@ -2554,20 +2583,33 @@ final class AppState {
             markQuotaFailure(.antigravity, error)
             return
         }
-        let initialLoginKey = account.refreshKey
         let alertEntryVersion = primaryQuotaAlertVersion(for: .antigravity)
-        let sessionKey = account.refreshToken ?? account.accessToken ?? account.source.rawValue
+        let sessionKey = account.credentialSignature ?? account.refreshToken ?? account.accessToken ?? account.source.rawValue
         let cliResult = await AntigravityQuotaClient.fetchCLIQuota(
             sessionKey: sessionKey,
             force: reason == .userInitiated
         )
-        guard antigravityAccount?.refreshKey == initialLoginKey, antigravityError == nil else { return }
+        applyAntigravityQuotaResult(
+            cliResult,
+            for: account,
+            alertEntryVersion: alertEntryVersion,
+            alertSettingsVersion: alertSettingsVersion
+        )
+    }
+
+    func applyAntigravityQuotaResult(
+        _ cliResult: AntigravityQuotaClient.CLIResult,
+        for initialAccount: AntigravityAccount,
+        alertEntryVersion: UInt64,
+        alertSettingsVersion: UInt64
+    ) {
+        guard let current = antigravityAccount,
+              !antigravityIdentityChanged(previous: current, next: initialAccount),
+              antigravityError == nil else { return }
 
         switch cliResult {
         case .success(var snapshot):
-            guard let current = antigravityAccount,
-                  !antigravityIdentityChanged(previous: current, next: account) else { return }
-            account = current
+            var account = current
             account.planType = account.planType ?? antigravityQuota?.planType
             antigravityAccount = account
             snapshot.planType = account.planType
@@ -2881,6 +2923,7 @@ final class AppState {
             state.refresh.lastSuccessAt = updatedAt
             state.refresh.lastError = nil
             state.refresh.lastErrorIsNetwork = false
+            state.refresh.lastErrorIsSignedOut = false
             state.refresh.consecutiveFailures = 0
             state.refresh.failureCooldownUntil = nil
             if QuotaRefreshPolicy.clearsBackoffOnSuccess(app, source: source) {
@@ -2970,16 +3013,28 @@ final class AppState {
             )
         }
         updatePrimaryState(app) { state in
+            let isSignedOut: Bool = {
+                if case .antigravitySignedOut = error { return true }
+                return false
+            }()
+            let wasSignedOut = state.refresh.lastErrorIsSignedOut
             state.error = message
             state.refresh.lastError = message
             state.refresh.lastErrorIsNetwork = error?.isNetworkFailure == true
+            state.refresh.lastErrorIsSignedOut = isSignedOut
             if error?.isRateLimited == true {
                 state.refresh.backoffUntil = Date().addingTimeInterval(rateLimitBackoff)
             } else if error != nil {
                 // 只统计真实发出过请求的失败；退避提示、未登录等不带 error 的调用不计数。
-                state.refresh.consecutiveFailures += 1
+                if wasSignedOut != isSignedOut {
+                    state.refresh.consecutiveFailures = 1
+                } else {
+                    state.refresh.consecutiveFailures += 1
+                }
                 state.refresh.failureCooldownUntil = QuotaRefreshPolicy.failureCooldown(
-                    for: app, consecutiveFailures: state.refresh.consecutiveFailures
+                    for: app,
+                    consecutiveFailures: state.refresh.consecutiveFailures,
+                    error: error
                 ).map { Date().addingTimeInterval($0) }
             }
         }
