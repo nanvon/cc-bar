@@ -424,7 +424,7 @@ struct StatsView: View {
     @State private var pendingNavigation: StatsNavigationRequest?
     /// 概览 / 额度页的滚动画布是否已离开顶部，决定顶栏分隔线是否显示（见 `showsTopBarDivider`）。
     @State private var canvasScrolled = false
-    /// 一屏高度分配的实测值（规则见 `overviewBottomRowMinHeight`）：概览 KPI 行、概览下排。
+    /// 一屏高度分配的实测值：概览 KPI 行、概览下排（用量构成）。
     @State private var overviewTopHeight: CGFloat = 0
     @State private var overviewBottomHeight: CGFloat = 0
 
@@ -526,10 +526,9 @@ struct StatsView: View {
     /// 更窄(如最小窗口)时回落单列堆叠,避免内容挤压截断。
     static let wideCanvasWidth: CGFloat = 880
 
-    /// 默认窗口 1440×900 下的一屏高度分配：概览下排（用量构成 + 高消耗对话）至少 390pt，
+    /// 默认窗口 1440×900 下的一屏高度分配：概览下排（用量构成）按内容高度实测，
     /// 用量柱状图那一排吃掉剩余高度、260~300pt。
     /// 用量构成列表区固定高度、内部滚动，不会撑高下排。
-    static let overviewBottomRowMinHeight: CGFloat = 390
     static let overviewUsageRowMinHeight: CGFloat = 260
     /// 柱状图那一排的上限：窗口比默认高很多时不再继续拉高，多出的高度留在页面底部，
     /// 避免图表和 Token 拆分被拉成细长比例、面板内部出现大块空白。
@@ -555,7 +554,6 @@ struct StatsView: View {
         let model = overviewModel
         let scope = StatsOverviewScope(range: range, granularity: granularity, serviceFilter: serviceFilter)
         let contentWidth = max(0, canvasWidth - 40)
-        let compositionWidth = isWide ? ((contentWidth - 12) * (5.0 / 9.0)).rounded(.down) : contentWidth
         return VStack(alignment: .leading, spacing: 12) {
             OverviewKPIRow(model: model, serviceFilter: serviceFilter, availableWidth: contentWidth)
                 .onHeightChange { overviewTopHeight = $0 }
@@ -571,23 +569,14 @@ struct StatsView: View {
                 OverviewTokenBreakdownPanel(model: model)
             }
 
-            StatsSplitRow(
-                isWide: isWide,
-                width: contentWidth,
-                leadingFraction: 5.0 / 9.0,
-                minHeight: isWide ? Self.overviewBottomRowMinHeight : nil
-            ) {
-                OverviewCompositionPanel(
-                    model: model,
-                    scope: scope,
-                    availableWidth: compositionWidth,
-                    dimension: $session.compositionDimension,
-                    onSelectService: { app in serviceFilter = filter(for: app) },
-                    navigate: navigate
-                )
-            } trailing: {
-                OverviewTopConversationsPanel(model: model, navigate: navigate)
-            }
+            OverviewCompositionPanel(
+                model: model,
+                scope: scope,
+                availableWidth: contentWidth,
+                dimension: $session.compositionDimension,
+                onSelectService: { app in serviceFilter = filter(for: app) },
+                navigate: navigate
+            )
             .onHeightChange { overviewBottomHeight = $0 }
         }
         // 顶部不留白:与顶栏的间距由顶栏下边距给出(见 topBar)。
@@ -1848,7 +1837,7 @@ private struct OverviewCompositionPanel: View {
     @State private var expandedProvider: ModelProvider?
     @State private var expandedModel: String?
 
-    /// 刚过 `880pt` 并排断点时左栏约 460~539pt，收窄主数列并隐藏次要的输出速度列，留足左侧名称空间。
+    /// 窄宽兜底：可用宽度不足 540pt 时收窄主数列并隐藏次要的输出速度列，留足左侧名称空间。
     private var isCompactWidth: Bool { availableWidth < 540 }
     private var tokenColumnWidth: CGFloat { isCompactWidth ? 74 : 86 }
     private var costColumnWidth: CGFloat { isCompactWidth ? 76 : 86 }
@@ -1866,7 +1855,7 @@ private struct OverviewCompositionPanel: View {
                     selection: $dimension
                 )
             ),
-            fillHeight: true
+            fillHeight: false
         ) {
             if rows.isEmpty || !model.totalsAll.hasUsage {
                 placeholderHeight(120, message: emptyMessage)
@@ -1920,7 +1909,7 @@ private struct OverviewCompositionPanel: View {
     }
 
     /// 列表区固定高度（约 5.8 行双行行高，露出半行提示可滚动），四个维度与提供商展开都在区内滚动，
-    /// 面板高度不随维度、行数变化；面板总高约 376pt，低于下排 390pt 下限，切换维度不挤压上方柱状图。
+    /// 面板高度不随维度、行数变化；切换维度不挤压上方柱状图。
     private static let listHeight: CGFloat = 240
     /// 四个维度共用输出速度列宽，提供商展开的模型子行也与此对齐。
     private static let speedColumnWidth: CGFloat = 70
@@ -2080,6 +2069,7 @@ private struct OverviewCompositionPanel: View {
                 .font(.system(size: 11.5, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .help(row.model)
             Spacer(minLength: 8)
             // 数值列与父行的 Tokens / 费用 / 输出速度列对齐（同样 8pt 间距），占比、命中率、箭头位留空。
             HStack(spacing: 8) {
@@ -2166,72 +2156,9 @@ private struct OverviewCompositionPanel: View {
     }
 }
 
-// MARK: Top conversations panel（高消耗对话）
+// MARK: Top conversation row（高消耗对话行，项目详情页用）
 
-private struct OverviewTopConversationsPanel: View {
-    let model: StatsOverviewModel
-    let navigate: (StatsNavigationRequest.Target) -> Void
-
-    var body: some View {
-        let rows = model.topConversations
-        Panel(
-            title: "Top conversations",
-            chinese: "高消耗对话",
-            right: AnyView(
-                HStack(spacing: 10) {
-                    if let share = model.topConversationsShare {
-                        Text(model.rankMetric == .tokens
-                            ? tr(
-                                "Top \(rows.count) = \(StatsFormatter.percent(share)) of tokens",
-                                "前 \(rows.count) 个占 Tokens \(StatsFormatter.percent(share))"
-                            )
-                            : tr(
-                                "Top \(rows.count) = \(StatsFormatter.percent(share)) of cost",
-                                "前 \(rows.count) 个占费用 \(StatsFormatter.percent(share))"
-                            ))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                    }
-                    StatsLinkButton(title: tr("All conversations ›", "全部对话 ›")) {
-                        navigate(.conversationsByRank)
-                    }
-                }
-            ),
-            fillHeight: true
-        ) {
-            if rows.isEmpty {
-                placeholderHeight(120, message: tr(
-                    "No local conversations in this range",
-                    "该范围内没有本机对话"
-                ))
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        if index > 0 { Divider() }
-                        TopConversationRowView(
-                            index: index,
-                            row: row,
-                            share: model.share(of: row.summary.totals),
-                            barRatio: barRatio(row, first: rows.first),
-                            roomy: true,
-                            metric: model.rankMetric
-                        ) {
-                            navigate(.conversation(row.id))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func barRatio(_ row: TopConversationRow, first: TopConversationRow?) -> Double {
-        guard let first else { return 0 }
-        return StatsRankMetric.ratio(row.rankValue(model.rankMetric), to: first.rankValue(model.rankMetric))
-    }
-}
-
-/// 高消耗对话的一行，概览与项目页共用。
+/// 高消耗对话的一行，项目详情页使用。
 struct TopConversationRowView: View {
     let index: Int
     let row: TopConversationRow
