@@ -442,7 +442,7 @@ final class AntigravityCredentialsTests: XCTestCase {
                     return .init(data: nil, errorData: Data("HTTP 429 RESOURCE_EXHAUSTED".utf8), exitStatus: 1, timedOut: false, drained: true)
                 case "blockingSuccess":
                     entered.signal()
-                    gate.wait()
+                    if runs.get() == 2 { _ = gate.wait(timeout: .now() + 5) }
                     let json = Data(#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","name":"5H","window":"5h","remaining_fraction":0.66,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}"#.utf8)
                     return .init(data: json, errorData: nil, exitStatus: 0, timedOut: false, drained: true)
                 default:
@@ -471,6 +471,7 @@ final class AntigravityCredentialsTests: XCTestCase {
             }
         }
         async let second = query.fetch(sessionKey: "s", force: true)
+        async let other = query.fetch(sessionKey: "other", force: true)
         try await Task.sleep(nanoseconds: 50_000_000)
         gate.signal()
 
@@ -478,7 +479,8 @@ final class AntigravityCredentialsTests: XCTestCase {
         guard case .success(let s1) = r1, case .success(let s2) = r2 else {
             return XCTFail("expected both coalesced callers to succeed")
         }
-        XCTAssertEqual(runs.get(), 2, "concurrent fetches must coalesce onto one agy subprocess")
+        guard case .success = await other else { return XCTFail("new session must query independently") }
+        XCTAssertEqual(runs.get(), 3, "only callers from the same session may share a result")
         XCTAssertEqual(s1.primaryWindow?.remainingPercent ?? 0, 66, accuracy: 0.01)
         XCTAssertEqual(s2.primaryWindow?.remainingPercent ?? 0, 66, accuracy: 0.01)
 
@@ -487,12 +489,69 @@ final class AntigravityCredentialsTests: XCTestCase {
         guard case .failure(let err) = await query.fetch(sessionKey: "s", force: true), err.isRateLimited else {
             return XCTFail("expected 429 failure")
         }
-        XCTAssertEqual(runs.get(), 3)
+        XCTAssertEqual(runs.get(), 4)
         await query.clearTransientCooldownOnWake()
         guard case .failure(let stillLimited) = await query.fetch(sessionKey: "s", force: false), stillLimited.isRateLimited else {
             return XCTFail("expected 429 backoff to remain active after wake")
         }
-        XCTAssertEqual(runs.get(), 3)
+        XCTAssertEqual(runs.get(), 4)
+    }
+
+    func testLoginRateLimitStopsUsageUntilDeadlineEvenOnForce() async throws {
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let suiteName = "ccbar-ag-login-limit-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let checks = AtomicBox(0)
+        let token = AntigravityCredentials.CLIToken(
+            accessToken: "live", expiryDate: clock.now.addingTimeInterval(660), signature: "a"
+        )
+        let query = AntigravityQuotaClient.CLIQuery(
+            defaults: defaults,
+            now: { clock.now },
+            loadCLIToken: { .found(token) },
+            cliExecutable: { URL(fileURLWithPath: "/nonexistent/agy") },
+            proxyEnvironment: { [:] },
+            runCLI: { _, _ in
+                XCTFail("must not run usage after rate limit")
+                return .init(data: nil, errorData: nil, exitStatus: 1, timedOut: false, drained: true)
+            },
+            loginStatus: { _, _ in
+                checks.withLock { $0 += 1 }
+                return .rateLimited
+            }
+        )
+        for delay: TimeInterval in [0, 599, 1] {
+            clock.advance(by: delay)
+            await query.clearTransientCooldownOnWake()
+            guard case .failure(let error) = await query.fetch(sessionKey: "s", force: true), error.isRateLimited else {
+                return XCTFail("expected rate limit")
+            }
+            XCTAssertEqual(checks.get(), delay == 1 ? 2 : 1)
+        }
+        // 凭据仍有 60 秒有效期，不能提前判定过期。
+        XCTAssertTrue(token.isValid(at: clock.now))
+        clock.advance(by: 60)
+        XCTAssertFalse(token.isValid(at: clock.now))
+    }
+
+    func testStructuredCodesAndIncompleteAuthOutput() {
+        func evaluate(_ value: String, drained: Bool = true) -> Result<QuotaSnapshot, QuotaError> {
+            AntigravityQuotaClient.evaluateCLIRun(.init(
+                data: Data(value.utf8), errorData: nil, exitStatus: 1, timedOut: false, drained: drained
+            ))
+        }
+        for json in [#"{"error":{"code":429,"status":"ERROR"}}"#, #"{"code":"429"}"#] {
+            guard case .failure(let error) = evaluate(json), error.isRateLimited else {
+                return XCTFail("missed structured rate limit")
+            }
+        }
+        guard case .failure(.antigravitySignedOut) = evaluate(#"{"error":{"code":401}}"#),
+              case .failure(.transport) = evaluate("Not logged in", drained: false),
+              case .failure(.transport) = evaluate("HTTP 503 Please sign in"),
+              case .failure(.transport) = evaluate("error code 40123"),
+              case .failure(.transport) = evaluate("error code 42923")
+        else { return XCTFail("misclassified CLI failure") }
     }
 
     func testCLIQueryMissingOrUnrefreshableExpiredTokenSignsOutWithoutRunningCLI() async throws {
@@ -544,7 +603,7 @@ final class AntigravityCredentialsTests: XCTestCase {
         XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "dial tcp: connection refused")), .unknown)
         XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "keychain error: interaction is not allowed")), .unknown)
         XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "HTTP 503 service unavailable")), .unknown)
-        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "HTTP 429 rate limit exceeded")), .unknown)
+        XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "HTTP 429 rate limit exceeded")), .rateLimited)
         XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "<html>Please sign in to corporate proxy</html>")), .unknown)
         XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(1, "Error: unknown command \"login\"")), .unknown)
         XCTAssertEqual(AntigravityQuotaClient.evaluateLoginStatus(run(2, "flag provided but not defined: -status")), .unknown)

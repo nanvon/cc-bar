@@ -128,13 +128,13 @@ nonisolated enum QuotaRefreshPolicy {
         switch app {
         case .antigravity:
             guard consecutiveFailures > 0 else { return nil }
-            let steps: [TimeInterval]
+            let minutes: [Int]
             if case .antigravitySignedOut = error {
-                steps = [15 * 60, 30 * 60, 60 * 60]
+                minutes = [15, 30, 60]
             } else {
-                steps = [2 * 60, 5 * 60, 15 * 60, 30 * 60, 60 * 60]
+                minutes = [2, 5, 15, 30, 60]
             }
-            return steps[min(consecutiveFailures - 1, steps.count - 1)]
+            return TimeInterval(minutes[min(consecutiveFailures - 1, minutes.count - 1)]) * 60
         case .codex, .claude, .cursor, .commandCode, .opencodeGo: return nil
         }
     }

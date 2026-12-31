@@ -2584,7 +2584,7 @@ final class AppState {
             return
         }
         let alertEntryVersion = primaryQuotaAlertVersion(for: .antigravity)
-        let sessionKey = account.credentialSignature ?? account.refreshToken ?? account.accessToken ?? account.source.rawValue
+        let sessionKey = account.refreshKey
         let cliResult = await AntigravityQuotaClient.fetchCLIQuota(
             sessionKey: sessionKey,
             force: reason == .userInitiated
@@ -2606,6 +2606,15 @@ final class AppState {
         guard let current = antigravityAccount,
               !antigravityIdentityChanged(previous: current, next: initialAccount),
               antigravityError == nil else { return }
+
+        // agy 可能在查询期间轮换令牌。同账号成功结果仍可用，旧凭据失败不能重新锁住新登录。
+        if current.refreshKey != initialAccount.refreshKey {
+            switch cliResult {
+            case .success: break
+            case .failure(let error) where error.isRateLimited: break
+            default: return
+            }
+        }
 
         switch cliResult {
         case .success(var snapshot):

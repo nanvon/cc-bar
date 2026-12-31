@@ -40,8 +40,6 @@ nonisolated enum CredentialFileSource: String, Sendable, Equatable {
 }
 
 nonisolated enum AntigravityCredentials {
-    static let refreshSkew: TimeInterval = 300 // 5 分钟
-
     /// 钥匙串是 GUI / 新版 agy 的当前登录态，优先于可能已过期的遗留文件。
     /// 钥匙串存在但读不出时直接报错，不借用另一份可能属于旧账号的登录。
     /// 未登录时返回 `nil`，由调用方展示“未配置/未登录”引导。
@@ -178,25 +176,21 @@ nonisolated enum AntigravityCredentials {
         proc.arguments = ["find-generic-password", "-s", service, "-a", account, "-w"]
         proc.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
-        let err = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = err
+        // 只使用退出码，避免 stderr 写满时阻塞钥匙串读取或泄露诊断信息。
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
         } catch {
             return .unreadable(.transport("agy keychain read failed: \(error)"))
         }
         pipe.fileHandleForWriting.closeFile()
-        err.fileHandleForWriting.closeFile()
         let out = pipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         // 44 = errSecItemNotFound
         if proc.terminationStatus == 44 { return .missing }
         guard proc.terminationStatus == 0, !out.isEmpty else {
-            let msg = String(data: errData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return .unreadable(.transport("agy keychain read failed: exit \(proc.terminationStatus) \(msg)"))
+            return .unreadable(.transport("agy keychain read failed: exit \(proc.terminationStatus)"))
         }
         return parseKeychainToken(out)
     }
@@ -296,7 +290,7 @@ nonisolated enum AntigravityCredentials {
 
     nonisolated static func isExpired(expiryDate: Date?, now: Date = Date()) -> Bool {
         guard let expiryDate else { return true }
-        return expiryDate.timeIntervalSince(now) < refreshSkew
+        return expiryDate <= now
     }
 
     // MARK: - Helpers

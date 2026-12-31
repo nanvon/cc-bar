@@ -36,6 +36,7 @@ nonisolated enum AntigravityQuotaClient {
     /// `agy login --status` 的结论。只有明确未登录才算 `.signedOut`；旧版 agy 不支持该命令、超时等都算 `.unknown`。
     enum CLILoginStatus: Sendable, Equatable {
         case signedIn
+        case rateLimited
         case signedOut
         case unknown
     }
@@ -88,7 +89,7 @@ nonisolated enum AntigravityQuotaClient {
         private var signedOutRetryAfter: Date?
 
         /// 单飞任务：防止 actor 重入期间并发拉起多个 `agy` 子进程。
-        private var inFlightTask: Task<CLIResult, Never>?
+        private var inFlight: (key: String, task: Task<CLIResult, Never>)?
 
         private let defaults: UserDefaults
         private let nowHandler: @Sendable () -> Date
@@ -133,8 +134,23 @@ nonisolated enum AntigravityQuotaClient {
         }
 
         func fetch(sessionKey: String, force: Bool) async -> CLIResult {
-            if let existing = inFlightTask {
-                return await existing.value
+            // 同一登录共享包括钥匙串读取在内的整次查询。切换登录时等旧任务结束，绝不借用其结果。
+            while let existing = inFlight {
+                if existing.key == sessionKey { return await existing.task.value }
+                _ = await existing.task.value
+            }
+            let task = Task<CLIResult, Never> {
+                defer { self.inFlight = nil }
+                return await self.query(force: force)
+            }
+            inFlight = (sessionKey, task)
+            return await task.value
+        }
+
+        private func query(force: Bool) async -> CLIResult {
+            // 429 是服务级退避，手动刷新、唤醒和凭据变化都不能绕过。
+            if lastError.isRateLimited, let until = transientRetryAfter, nowHandler() < until {
+                return .failure(lastError)
             }
             guard let executable = cliExecutableHandler() else {
                 return .cliMissing
@@ -161,10 +177,6 @@ nonisolated enum AntigravityQuotaClient {
                 return .failure(error)
             }
 
-            if let existing = inFlightTask {
-                return await existing.value
-            }
-
             let now = nowHandler()
             if trackedSignature != token.signature {
                 trackedSignature = token.signature
@@ -187,16 +199,7 @@ nonisolated enum AntigravityQuotaClient {
                 }
             }
 
-            let task = Task<CLIResult, Never> {
-                await self.executeSandboxedQuery(
-                    executable: executable,
-                    environment: environment,
-                    token: token
-                )
-            }
-            inFlightTask = task
-            defer { inFlightTask = nil }
-            return await task.value
+            return await executeSandboxedQuery(executable: executable, environment: environment, token: token)
         }
 
         private func executeSandboxedQuery(
@@ -209,6 +212,11 @@ nonisolated enum AntigravityQuotaClient {
             let status = await Task.detached(priority: .utility) {
                 statusHandler(executable, environment)
             }.value
+            if status == .rateLimited {
+                let error = QuotaError.http(429, "Antigravity CLI login status is rate limited")
+                recordTransientFailure(error, now: nowHandler())
+                return .failure(error)
+            }
             if status == .signedOut {
                 return handleAuthFailure(
                     token: token,
@@ -237,7 +245,6 @@ nonisolated enum AntigravityQuotaClient {
                     )
                 }
                 // 超时、429、网络瞬断、非 SUCCESS 错误等均不判登出，走有限退避自动恢复。
-                unconfirmedAuthFailureSignature = nil
                 recordTransientFailure(error, now: completedAt, detail: AntigravityQuotaClient.describe(run))
                 return .failure(error)
             }
@@ -254,9 +261,9 @@ nonisolated enum AntigravityQuotaClient {
                signedOutSignature != token.signature,
                unconfirmedAuthFailureSignature != token.signature
             {
-                unconfirmedAuthFailureSignature = token.signature
                 let error = QuotaError.transport("Antigravity CLI authentication check failed")
                 recordTransientFailure(error, now: now, detail: "unconfirmed auth failure: \(detail)")
+                unconfirmedAuthFailureSignature = token.signature
                 return .failure(error)
             }
             markSignedOut(token.signature, now: now, detail: detail)
@@ -264,6 +271,10 @@ nonisolated enum AntigravityQuotaClient {
         }
 
         private func recordTransientFailure(_ error: QuotaError, now: Date, detail: String? = nil) {
+            unconfirmedAuthFailureSignature = nil
+            signedOutSignature = nil
+            signedOutConfirmCount = 0
+            signedOutRetryAfter = nil
             lastError = error
             if error.isRateLimited {
                 transientRetryAfter = now.addingTimeInterval(Self.rateLimitCooldown)
@@ -344,25 +355,25 @@ nonisolated enum AntigravityQuotaClient {
             let errText = (root["error"] as? String)
                 ?? (errDict?["message"] as? String)
                 ?? ""
-            let errCode = (errDict?["status"] as? String)
-                ?? (errDict?["code"].map { "\($0)" })
-                ?? ""
+            let status = errDict?["status"] as? String ?? root["status"] as? String ?? ""
+            let code = (errDict?["code"] ?? root["code"]).map { String(describing: $0) } ?? ""
             let topMessage = root["message"] as? String ?? ""
             let message = [
                 root["response"] as? String ?? "",
                 errText,
-                errCode,
+                status,
+                code.isEmpty ? "" : "code: \(code)",
                 topMessage,
                 stderrText,
             ].joined(separator: " ").lowercased()
-            return .failure(classifyFailureText(message, timedOut: run.timedOut))
+            return .failure(classifyFailureText(message, incomplete: run.timedOut || !run.drained || run.exitStatus == nil))
         }
         let stdoutText = run.data.flatMap { String(data: $0, encoding: .utf8) }?.lowercased() ?? ""
         let combined = stdoutText + " " + stderrText
-        return .failure(classifyFailureText(combined, timedOut: run.timedOut))
+        return .failure(classifyFailureText(combined, incomplete: run.timedOut || !run.drained || run.exitStatus == nil))
     }
 
-    private static func classifyFailureText(_ text: String, timedOut: Bool) -> QuotaError {
+    private static func classifyFailureText(_ text: String, incomplete: Bool) -> QuotaError {
         if isRateLimitText(text) {
             return .http(429, "Antigravity CLI quota is rate limited")
         }
@@ -372,8 +383,8 @@ nonisolated enum AntigravityQuotaClient {
         if let networkKind = classifyNetworkFailure(text) {
             return .network(networkKind)
         }
-        if timedOut {
-            return .transport("Antigravity CLI timed out")
+        if incomplete || isTransientServiceError(text) {
+            return .transport("Antigravity CLI quota unavailable")
         }
         if isAuthFailureText(text) {
             return .antigravitySignedOut
@@ -382,12 +393,16 @@ nonisolated enum AntigravityQuotaClient {
     }
 
     private static func isRateLimitText(_ text: String) -> Bool {
-        [
+        if containsHTTPCode(429, in: text) { return true }
+        return [
             "rate limit", "rate_limit", "resource_exhausted", "too many requests",
-            "http 429", "http/1.1 429", "http/2 429", "status 429", "status: 429",
-            "status code 429", "status_code: 429", "code 429", "code: 429",
-            "429 too many", "429 resource_exhausted", "error 429", "(429)", "[429]",
+            "429 too many", "429 resource_exhausted", "(429)", "[429]",
         ].contains(where: text.contains)
+    }
+
+    private static func containsHTTPCode(_ code: Int, in text: String) -> Bool {
+        let pattern = #"\b(?:http(?:/1\.1|/2)?|status(?:[ _]code)?|code|error):?\s+\#(code)\b"#
+        return text.range(of: pattern, options: .regularExpression) != nil
     }
 
     private static func isInterceptedHTML(_ text: String) -> Bool {
@@ -416,26 +431,24 @@ nonisolated enum AntigravityQuotaClient {
     }
 
     private static func isAuthFailureText(_ text: String) -> Bool {
-        guard !isInterceptedHTML(text) else { return false }
+        if containsHTTPCode(401, in: text) { return true }
         return [
             "unauthenticated", "invalid_grant", "not logged in", "not signed in",
             "signed out", "logged out", "not authenticated", "login required",
             "authentication required", "please sign in", "please log in", "sign in again",
             "re-authenticate", "reauthenticate", "token has been expired or revoked",
             "oauth token revoked",
-            "http 401", "http/1.1 401", "http/2 401", "status 401", "status: 401",
-            "status code 401", "status_code: 401", "code 401", "code: 401",
-            "401 unauthorized", "401 unauthenticated", "error 401", "(401)", "[401]",
+            "401 unauthorized", "401 unauthenticated", "(401)", "[401]",
         ].contains(where: text.contains)
     }
 
-    private static func isTransientLoginStatusError(_ text: String) -> Bool {
-        if isRateLimitText(text) || isInterceptedHTML(text) || classifyNetworkFailure(text) != nil {
+    private static func isTransientServiceError(_ text: String) -> Bool {
+        if text.range(of: #"\b5[0-9]{2}\b"#, options: .regularExpression) != nil {
             return true
         }
         return [
             "keychain", "errsec", "interaction is not allowed", "permission denied",
-            "operation not permitted", "sandbox", "502", "503", "504",
+            "operation not permitted", "sandbox", "proxy authentication required",
             "service unavailable", "temporarily unavailable", "internal server error",
         ].contains(where: text.contains)
     }
@@ -480,7 +493,7 @@ nonisolated enum AntigravityQuotaClient {
     }
 
     /// 退出码 0 为已登录；退出码 1 仅在输出完整且明确包含未登录语义时判 `.signedOut`。
-    /// 旧版不支持该命令、超时、输出未排空、空输出、钥匙串/网络/代理/5xx 等临时错误一律按 `.unknown` 处理，交由沙箱内 `/usage` 判定。
+    /// 明确限流时停止查询并退避。旧版不支持该命令、超时、输出未排空、空输出、钥匙串/网络/代理/5xx 等临时错误一律按 `.unknown` 处理，交由沙箱内 `/usage` 判定。
     static func evaluateLoginStatus(_ run: CLIRun) -> CLILoginStatus {
         guard !run.timedOut, run.drained, let exitStatus = run.exitStatus else { return .unknown }
         if exitStatus == 0 { return .signedIn }
@@ -495,7 +508,8 @@ nonisolated enum AntigravityQuotaClient {
             "usage:", "not defined", "unrecognized",
             "invalid flag", "invalid option", "invalid argument", "invalid command",
         ].contains(where: text.contains)
-        if unsupported || isTransientLoginStatusError(text) {
+        if isRateLimitText(text) { return .rateLimited }
+        if unsupported || isInterceptedHTML(text) || classifyNetworkFailure(text) != nil || isTransientServiceError(text) {
             return .unknown
         }
         return isExplicitSignedOutStatusText(text) ? .signedOut : .unknown

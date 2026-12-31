@@ -613,6 +613,9 @@ final class QuotaRefreshGateTests: XCTestCase {
         XCTAssertEqual(appState.antigravityRefreshState.consecutiveFailures, 0)
         XCTAssertFalse(appState.antigravityRefreshState.lastErrorIsSignedOut)
         XCTAssertNotNil(appState.antigravityQuota, "same-account token rotation must keep cached quota")
+        appState.applyAntigravityQuotaResult(.signedOut, for: accountV1, alertEntryVersion: 0, alertSettingsVersion: 0)
+        XCTAssertFalse(appState.antigravityRefreshState.lastErrorIsSignedOut)
+        XCTAssertNil(appState.antigravityRefreshState.failureCooldownUntil)
 
         // 4. 在途刷新期间同一账号 token 轮换（accountV1 -> accountV2），成功结果不应被静默丢弃。
         let recoveredSnapshot = QuotaSnapshot(
