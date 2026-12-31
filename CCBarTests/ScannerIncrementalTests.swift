@@ -1170,6 +1170,75 @@ final class ScannerIncrementalTests: XCTestCase {
         XCTAssertEqual(backfilled.entries.count, 0, "回填重读旧文件不得重复入账")
     }
 
+    func testKettuTitlesIndexAndPriority() throws {
+        let kettuDir = tempDir.appendingPathComponent("Kettu/state", isDirectory: true)
+        try FileManager.default.createDirectory(at: kettuDir, withIntermediateDirectories: true)
+        let sessionsURL = kettuDir.appendingPathComponent("sessions.json")
+        let payload = """
+        {"version":1,"sessions":[
+          {"agentId":"claude-code","acpSessionId":"cccc","title":"Kettu 改名标题","titleSource":"written"},
+          {"agentId":"antigravity","acpSessionId":"agy-1","title":"Antigravity 中文标题","titleSource":"agent"},
+          {"agentId":"codex","acpSessionId":"codex-1","title":"Codex 标题"},
+          {"agentId":"claude-code","acpSessionId":"","title":"空 ID 忽略"},
+          {"agentId":"claude-code","acpSessionId":"cccc","title":"后一条不覆盖先出现的"}
+        ]}
+        """
+        try Data(payload.utf8).write(to: sessionsURL)
+        let kettu = ConversationTitleIndex.kettuTitles(at: sessionsURL)
+        XCTAssertEqual(kettu.claude, ["cccc": "Kettu 改名标题"])
+        XCTAssertEqual(kettu.antigravity, ["agy-1": "Antigravity 中文标题"])
+        XCTAssertEqual(ConversationTitleIndex.kettuTitles(at: kettuDir.appendingPathComponent("missing.json")).claude, [:])
+
+        let (projects, container) = try claudeContainer()
+        try writeLines([
+            #"{"type":"ai-title","sessionId":"cccc","aiTitle":"AI 自动标题"}"#,
+            #"{"type":"user","sessionId":"cccc","timestamp":"2026-10-15T00:00:00Z","message":{"role":"user","content":"首条用户提问"}}"#,
+            claudeMessage(session: "cccc", id: "k1", minute: 1, output: 10),
+        ], to: container.appendingPathComponent("cccc.jsonl"))
+        let index = ConversationTitleIndex.ClaudeIndex(titles: ["cccc": "history 标题"], projects: [:])
+
+        let overHistoryAndAI = ClaudeJSONLScanner.scan(
+            previous: [:], seenMessageIds: [], root: projects,
+            conversationIndex: index, kettuTitles: kettu.claude
+        )
+        XCTAssertEqual(overHistoryAndAI.conversationSeeds.first?.title, "Kettu 改名标题")
+
+        let sessionDirectory = container.appendingPathComponent("cccc", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDirectory, withIntermediateDirectories: true)
+        try Data(#"{"customTitle":"自定义标题"}"#.utf8).write(to: sessionDirectory.appendingPathComponent("custom-title.json"))
+        let customWins = ClaudeJSONLScanner.scan(
+            previous: [:], seenMessageIds: [], root: projects,
+            conversationIndex: index, kettuTitles: kettu.claude
+        )
+        XCTAssertEqual(customWins.conversationSeeds.first?.title, "自定义标题", "显式 custom-title 仍高于 Kettu 侧栏标题")
+
+        // 文件未变的增量轮次也能拿到更新后的 Kettu 标题。
+        try FileManager.default.removeItem(at: sessionDirectory.appendingPathComponent("custom-title.json"))
+        let updated = ClaudeJSONLScanner.scan(
+            previous: overHistoryAndAI.newState, seenMessageIds: overHistoryAndAI.newSeenIds,
+            root: projects, conversationIndex: index, kettuTitles: ["cccc": "Kettu 新标题"]
+        )
+        XCTAssertEqual(updated.conversationSeeds.first?.title, "Kettu 新标题")
+
+        let kettuSessionsDir = "/Users/test/Library/Application Support/Kettu/state"
+        XCTAssertTrue(UsageLogWatcher.candidateRoots(apps: [.claude], home: URL(fileURLWithPath: "/Users/test"))
+            .contains(kettuSessionsDir))
+        XCTAssertFalse(UsageLogWatcher.candidateRoots(apps: [.codex], home: URL(fileURLWithPath: "/Users/test"))
+            .contains(kettuSessionsDir))
+        let roots = UsageScanRoots(
+            claudeRoot: projects,
+            claudeConversationIndex: { index },
+            codexRoots: [],
+            codexTitles: { [:] },
+            piRoot: tempDir.appendingPathComponent(".pi"),
+            opencodeDatabaseURL: tempDir.appendingPathComponent("opencode.db"),
+            dshRoot: tempDir.appendingPathComponent(".dsh"),
+            kettuSessionsURL: sessionsURL
+        )
+        XCTAssertTrue(UsageLogPathMatcher.standard(roots: roots, apps: [.claude]).matches(sessionsURL.path))
+        XCTAssertFalse(UsageLogPathMatcher.standard(roots: roots, apps: [.codex]).matches(sessionsURL.path))
+    }
+
     func testTitleCleanRemovesInjectedBlocks() {
         XCTAssertEqual(ConversationTitleIndex.clean("修复登录 <system-reminder>a\nb</system-reminder> 问题"), "修复登录 问题")
         XCTAssertEqual(ConversationTitleIndex.clean("看看这个<system-reminder>没有闭合"), "看看这个")

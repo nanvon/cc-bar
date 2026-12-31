@@ -207,6 +207,25 @@ final class AntigravityScannerTests: XCTestCase {
         XCTAssertEqual(sum(updated.entries, \.inputTokens), 100, "标题变化只替换原会话贡献")
     }
 
+    func testKettuTitleOverridesAnnotationAndRefreshesWithoutDatabaseChanges() throws {
+        let app = root("antigravity")
+        let db = try createDatabase(root: app, id: "kettu-agy")
+        insertGeneration(db, idx: 0, model: "gemini-3.8-flash", usage: PB.usage(input: 100, output: 50), time: baseTime)
+        sqlite3_close(db)
+        let annotation = app.appendingPathComponent("annotations/kettu-agy.pbtxt")
+        try FileManager.default.createDirectory(at: annotation.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"title: "English auto title""#.utf8).write(to: annotation)
+
+        let first = AntigravityScanner.scan(previous: nil, roots: [app], kettuTitles: ["kettu-agy": "Kettu 中文标题"])
+        XCTAssertEqual(first.conversationSeeds.first?.title, "Kettu 中文标题")
+        let unchanged = AntigravityScanner.scan(previous: first.newState, roots: [app], kettuTitles: ["kettu-agy": "Kettu 中文标题"])
+        XCTAssertTrue(unchanged.entries.isEmpty, "Kettu 标题未变时重复扫描不重算对话")
+
+        let renamed = AntigravityScanner.scan(previous: first.newState, roots: [app], kettuTitles: ["kettu-agy": "Kettu 改名后"])
+        XCTAssertEqual(renamed.refreshedConversationIDs, ["kettu-agy"])
+        XCTAssertEqual(renamed.conversationSeeds.first?.title, "Kettu 改名后")
+    }
+
     func testGUIAnnotationTitleSupportsUnicodeAndProtobufEscapes() {
         XCTAssertEqual(AntigravityScanner.parseAnnotationTitle(Data(#"title: "修复 \"登录\"\n问题""#.utf8)), "修复 \"登录\" 问题")
         XCTAssertEqual(AntigravityScanner.parseAnnotationTitle(Data(#"title: "\344\270\255\346\226\207""#.utf8)), "中文")

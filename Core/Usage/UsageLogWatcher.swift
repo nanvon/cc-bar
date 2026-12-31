@@ -113,6 +113,9 @@ nonisolated struct UsageLogPathMatcher: Sendable {
             files.append(database.deletingLastPathComponent()
                 .appendingPathComponent(database.lastPathComponent + "-wal"))
         }
+        if apps.contains(.claude) || apps.contains(.antigravity) {
+            files.append(roots.kettuSessionsURL)
+        }
         let bridgeRoots = apps.contains(.antigravity) ? roots.antigravityBridgeRoots : []
         return UsageLogPathMatcher(
             directories: pathVariants(directories),
@@ -239,8 +242,11 @@ final class UsageLogWatcher {
             // Magpie 的 agy 插件数据根。
             (.antigravity, ".local/state/magpie-agy-bridge/agy-home"),
         ]
-        let urls = candidates.compactMap { app, path in
+        var urls = candidates.compactMap { app, path in
             apps.contains(app) ? home.appendingPathComponent(path, isDirectory: true) : nil
+        }
+        if apps.contains(.claude) || apps.contains(.antigravity) {
+            urls.append(home.appendingPathComponent("Library/Application Support/Kettu/state", isDirectory: true))
         }
         return UsageLogPathMatcher.pathVariants(urls)
     }

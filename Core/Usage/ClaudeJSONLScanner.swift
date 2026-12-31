@@ -34,6 +34,7 @@ enum ClaudeJSONLScanner {
             seenMessageIds: seenMessageIds,
             root: defaultRoot(),
             conversationIndex: ConversationTitleIndex.claudeIndex(),
+            kettuTitles: ConversationTitleIndex.kettuTitles().claude,
             magpieUsageURL: MagpieUsageIndex.defaultURL(),
             onProgress: onProgress
         )
@@ -52,6 +53,7 @@ enum ClaudeJSONLScanner {
         knownOwner: (UInt64) -> String? = { _ in nil },
         root: URL,
         conversationIndex: ConversationTitleIndex.ClaudeIndex,
+        kettuTitles: [String: String] = [:],
         magpieUsageURL: URL? = nil,
         minimumMtime: Date? = nil,
         onProgress: ScanProgressCallback? = nil
@@ -432,9 +434,9 @@ enum ClaudeJSONLScanner {
                 historyPath: conversationIndex.projects[seed.id],
                 candidates: candidates
             )
-            // 标题优先级：custom-title.json → JSONL 内 custom-title → history.jsonl → JSONL 内 ai-title
-            // → 首条真实用户消息（跳过交接文本）。会话目录跟日志在同一个项目目录下；对话日志可能分布在
-            // 多个项目目录（移动过文件夹），逐个找。
+            // 标题优先级：custom-title.json → JSONL 内 custom-title → Kettu 侧栏标题 → history.jsonl
+            // → JSONL 内 ai-title → 首条真实用户消息（跳过交接文本）。会话目录跟日志在同一个项目目录下；
+            // 对话日志可能分布在多个项目目录（移动过文件夹），逐个找。
             var containers = [projectContainerName(root: root, file: URL(fileURLWithPath: seed.sourcePath))]
             for candidate in candidates where !containers.contains(candidate.container) {
                 containers.append(candidate.container)
@@ -450,6 +452,7 @@ enum ClaudeJSONLScanner {
             }
             seed.title = fileCustomTitle
                 ?? roundCustomTitles[seed.id]
+                ?? kettuTitles[seed.id]
                 ?? conversationIndex.titles[seed.id]
                 ?? roundAITitles[seed.id]
                 ?? roundFallbackTitles[seed.id]

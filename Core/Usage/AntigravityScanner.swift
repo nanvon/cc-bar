@@ -141,6 +141,7 @@ nonisolated enum AntigravityScanner {
     static func scan(
         previous: State?,
         roots: [URL],
+        kettuTitles: [String: String] = [:],
         onProgress: ScanProgressCallback? = nil
     ) -> Result {
         let scanRoots = expandedRoots(roots)
@@ -152,6 +153,10 @@ nonisolated enum AntigravityScanner {
         var titles = loadTitles(roots: scanRoots)
         for id in files.keys {
             if let title = annotationTitle(id: id, roots: scanRoots) { titles[id] = title }
+        }
+        // Kettu 侧栏标题覆盖 annotations / 摘要库里的英文自动标题，与 Kettu 里看到的对话名一致。
+        for (id, title) in kettuTitles where files[id] != nil {
+            titles[id] = title
         }
         let titleHashes = Dictionary(uniqueKeysWithValues: files.keys.map { id in
             (id, SHA256.hash(data: Data((titles[id] ?? "").utf8)).map { String(format: "%02x", $0) }.joined())

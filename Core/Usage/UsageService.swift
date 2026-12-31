@@ -21,6 +21,12 @@ nonisolated struct UsageScanRoots: Sendable {
     var antigravityRoots: [URL] = []
     /// agy 插件数据根，只供额度预估与 Popover 花费。默认空，理由同上。
     var antigravityBridgeRoots: [URL] = []
+    /// Kettu 侧栏标题（Claude / Antigravity）。默认空：测试不注入就不会读到用户真实标题。
+    var kettuTitles: @Sendable () -> ConversationTitleIndex.KettuTitles = {
+        ConversationTitleIndex.KettuTitles(claude: [:], antigravity: [:])
+    }
+    /// Kettu `state/sessions.json` 路径，仅用于 FSEvents 监听匹配。
+    var kettuSessionsURL: URL = ConversationTitleIndex.defaultKettuSessionsURL()
 
     /// DSH / DS Bot 的全部扫描根。
     var dshRoots: [URL] { [dshRoot] + dshAdditionalRoots }
@@ -41,7 +47,9 @@ nonisolated struct UsageScanRoots: Sendable {
             dshRoot: DshSessionScanner.defaultRoot,
             dshAdditionalRoots: [DshSessionScanner.dsBotRoot],
             antigravityRoots: AntigravityScanner.defaultRoots(),
-            antigravityBridgeRoots: AntigravityBridgeUsage.defaultRoots()
+            antigravityBridgeRoots: AntigravityBridgeUsage.defaultRoots(),
+            kettuTitles: { ConversationTitleIndex.kettuTitles() },
+            kettuSessionsURL: ConversationTitleIndex.defaultKettuSessionsURL()
         )
     }
 }
@@ -1183,8 +1191,12 @@ final class UsageService {
         }
         // Antigravity 对话库没有按时间过滤的入口，整体读取；读不出的库不进刷新集合，其对话沿用旧桶。
         let antigravityRoots = roots.antigravityRoots
+        let kettuAntigravityTitles = roots.kettuTitles().antigravity
         async let antigravityTask: AntigravityScanner.Result? = Self.scanIfEnabled(.antigravity, in: apps, skipped: nil) {
-            AntigravityScanner.scan(previous: nil, roots: antigravityRoots, onProgress: progress)
+            AntigravityScanner.scan(
+                previous: nil, roots: antigravityRoots,
+                kettuTitles: kettuAntigravityTitles, onProgress: progress
+            )
         }
         async let codexTask: CodexJSONLScanner.Result? = Self.scanIfEnabled(.codex, in: apps, skipped: nil) {
             await CodexJSONLScanner.scan(
@@ -1577,6 +1589,7 @@ final class UsageService {
         let claudeRoot = roots.claudeRoot
         let magpieUsageURL = roots.magpieUsageURL
         let claudeIndex = roots.claudeConversationIndex
+        let kettuTitles = roots.kettuTitles
         let codexRoots = roots.codexRoots
         let codexTitles = roots.codexTitles
         let claudeTask: Task<ClaudeJSONLScanner.Result, Never>? = pendingApps.contains(.claude)
@@ -1586,6 +1599,7 @@ final class UsageService {
                     seenMessageIds: [],
                     root: claudeRoot,
                     conversationIndex: claudeIndex(),
+                    kettuTitles: kettuTitles().claude,
                     magpieUsageURL: magpieUsageURL,
                     onProgress: progress
                 )
@@ -1632,9 +1646,13 @@ final class UsageService {
             }
             : nil
         let antigravityRoots = roots.antigravityRoots
+        let kettuAntigravityTitles = roots.kettuTitles().antigravity
         let antigravityTask: Task<AntigravityScanner.Result, Never>? = pendingApps.contains(.antigravity)
             ? Task.detached(priority: .utility) {
-                AntigravityScanner.scan(previous: nil, roots: antigravityRoots, onProgress: progress)
+                AntigravityScanner.scan(
+                    previous: nil, roots: antigravityRoots,
+                    kettuTitles: kettuAntigravityTitles, onProgress: progress
+                )
             }
             : nil
         let claude = await claudeTask?.value
@@ -2040,6 +2058,7 @@ final class UsageService {
         let claudeRoot = roots.claudeRoot
         let magpieUsageURL = roots.magpieUsageURL
         let claudeIndex = roots.claudeConversationIndex
+        let kettuTitles = roots.kettuTitles
         let codexRoots = roots.codexRoots
         let codexTitles = roots.codexTitles
         let piRoot = roots.piRoot
@@ -2080,6 +2099,7 @@ final class UsageService {
                 knownOwner: { ledgerSnapshot.conversationKey(containing: $0, app: .claude) },
                 root: claudeRoot,
                 conversationIndex: claudeIndex(),
+                kettuTitles: kettuTitles().claude,
                 magpieUsageURL: magpieUsageURL,
                 onProgress: progress
             )
@@ -2123,7 +2143,10 @@ final class UsageService {
             DshSessionScanner.scan(previous: [:], roots: dshRoots, onProgress: progress)
         }
         async let antigravityTask = Self.scanIfEnabled(.antigravity, in: apps, skipped: AntigravityScanner.Result(newState: previous.antigravity)) {
-            AntigravityScanner.scan(previous: nil, roots: antigravityRoots, onProgress: progress)
+            AntigravityScanner.scan(
+                previous: nil, roots: antigravityRoots,
+                kettuTitles: kettuTitles().antigravity, onProgress: progress
+            )
         }
 
         let claude = await claudeTask
@@ -2407,6 +2430,7 @@ final class UsageService {
         let claudeRoot = roots.claudeRoot
         let magpieUsageURL = roots.magpieUsageURL
         let claudeIndex = roots.claudeConversationIndex
+        let kettuTitles = roots.kettuTitles
         let codexRoots = roots.codexRoots
         let codexTitles = roots.codexTitles
         let piRoot = roots.piRoot
@@ -2431,6 +2455,7 @@ final class UsageService {
                 knownOwner: { ledgerSnapshot.conversationKey(containing: $0, app: .claude) },
                 root: claudeRoot,
                 conversationIndex: claudeIndex(),
+                kettuTitles: kettuTitles().claude,
                 magpieUsageURL: magpieUsageURL,
                 onProgress: progress
             )
@@ -2479,6 +2504,7 @@ final class UsageService {
             AntigravityScanner.scan(
                 previous: prev.antigravity,
                 roots: antigravityRoots,
+                kettuTitles: kettuTitles().antigravity,
                 onProgress: progress
             )
         }

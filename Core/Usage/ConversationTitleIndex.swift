@@ -7,6 +7,11 @@ nonisolated enum ConversationTitleIndex {
         var projects: [String: String]
     }
 
+    struct KettuTitles: Sendable {
+        var claude: [String: String]
+        var antigravity: [String: String]
+    }
+
     /// 索引文件按 (mtime, size) 缓存解析结果：每轮扫描都会调用，但索引文件
     /// 只在新会话产生时才变化，未变化时跳过整个读盘 + 逐行解析。
     /// Claude / Codex 两个扫描器在并行的 detached task 里各自调用，用锁保护缓存。
@@ -19,6 +24,7 @@ nonisolated enum ConversationTitleIndex {
     private static let codexCache = OSAllocatedUnfairLock<CachedIndex<[String: String]>?>(initialState: nil)
     private static let claudeCache = OSAllocatedUnfairLock<CachedIndex<ClaudeIndex>?>(initialState: nil)
     private static let customTitleCache = OSAllocatedUnfairLock<[String: CachedIndex<String?>]>(initialState: [:])
+    private static let kettuCache = OSAllocatedUnfairLock<[String: CachedIndex<KettuTitles>]>(initialState: [:])
 
     /// Claude 桌面端为会话起的标题：`<项目目录>/<sessionId>/custom-title.json` 的 `customTitle`，
     /// 与桌面端侧栏显示一致。按 (mtime, size) 缓存，文件不存在或没有标题时返回 nil。
@@ -61,6 +67,44 @@ nonisolated enum ConversationTitleIndex {
         }
         codexCache.withLock { $0 = CachedIndex(mtime: stamp.mtime, size: stamp.size, value: result) }
         return result
+    }
+
+    static func defaultKettuSessionsURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kettu/state/sessions.json")
+    }
+
+    /// Kettu 侧栏标题：`<Kettu 数据目录>/state/sessions.json` 中 `sessions` 数组的 `acpSessionId → title`。
+    /// Claude Code 走 Agent SDK 不写 `history.jsonl`，Antigravity 库内标题是英文自动摘要，都从这里对齐 Kettu 侧栏。
+    static func kettuTitles(at url: URL = defaultKettuSessionsURL()) -> KettuTitles {
+        guard let stamp = fileStamp(at: url) else {
+            kettuCache.withLock { $0[url.path] = nil }
+            return KettuTitles(claude: [:], antigravity: [:])
+        }
+        if let cached = kettuCache.withLock({ $0[url.path] }),
+           cached.mtime == stamp.mtime, cached.size == stamp.size {
+            return cached.value
+        }
+        var titles = KettuTitles(claude: [:], antigravity: [:])
+        if let data = try? Data(contentsOf: url),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let sessions = root["sessions"] as? [[String: Any]] {
+            for session in sessions {
+                guard let agent = session["agentId"] as? String,
+                      let id = session["acpSessionId"] as? String, !id.isEmpty,
+                      let title = clean(session["title"] as? String) else { continue }
+                switch agent {
+                case "claude-code":
+                    if titles.claude[id] == nil { titles.claude[id] = title }
+                case "antigravity":
+                    if titles.antigravity[id] == nil { titles.antigravity[id] = title }
+                default:
+                    continue
+                }
+            }
+        }
+        kettuCache.withLock { $0[url.path] = CachedIndex(mtime: stamp.mtime, size: stamp.size, value: titles) }
+        return titles
     }
 
     static func claudeIndex() -> ClaudeIndex {
