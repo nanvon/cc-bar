@@ -70,7 +70,7 @@ final class Scheduler {
                 } else {
                     delay = Self.displayWakeSettleDelay
                 }
-                scheduleSettleRefresh(delay: delay)
+                scheduleSettleRefresh(delay: delay, afterWake: true)
             }
         }
     }
@@ -258,10 +258,10 @@ final class Scheduler {
             cancelWakeSettle()
             return
         }
-        scheduleSettleRefresh(delay: Self.wakeSettleDelay)
+        scheduleSettleRefresh(delay: Self.wakeSettleDelay, afterWake: true)
     }
 
-    private func scheduleSettleRefresh(delay: TimeInterval) {
+    private func scheduleSettleRefresh(delay: TimeInterval, afterWake: Bool = false) {
         guard !suspendedForTermination, !isSystemAsleep else { return }
         cancelWakeSettle()
         // 先重排周期基线，防止稳定期期间 loopTask 紧跟着又触发一轮。
@@ -278,12 +278,12 @@ final class Scheduler {
             guard let self, !Task.isCancelled else { return }
             self.wakeTask = nil
             guard !self.isDisplayIdle, !self.isSystemAsleep else { return }
-            self.fireAllNow()
+            self.fireAllNow(afterWake: afterWake)
         }
     }
 
     /// 立即跑一遍全部任务并以此刻为新起点重排。用于系统唤醒 / 恢复可见。
-    private func fireAllNow() {
+    private func fireAllNow(afterWake: Bool = false) {
         guard !suspendedForTermination, !isSystemAsleep else { return }
         cancelWakeSettle()
         let now = Date()
@@ -299,6 +299,9 @@ final class Scheduler {
                     self?.fireTask = nil
                     self?.fireTaskID = nil
                 }
+            }
+            if afterWake {
+                await self?.appState?.prepareForSystemWake()
             }
             await self?.run(jobs)
         }

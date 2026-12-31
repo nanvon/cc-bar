@@ -494,4 +494,163 @@ final class QuotaRefreshGateTests: XCTestCase {
             XCTAssertTrue(QuotaRefreshPolicy.clearsBackoffOnSuccess(app, source: .antigravityCLI), "\(app)")
         }
     }
+
+    func testAntigravityBoundedFailureCooldownAndOtherProvidersUnchanged() {
+        // 临时失败按 2 -> 5 -> 15 -> 30 -> 60 分钟递增并封顶。
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 0), nil)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 1, error: .transport("err")), 2 * 60)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 2, error: .network(.cannotConnect)), 5 * 60)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 3, error: .transport("err")), 15 * 60)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 4, error: .transport("err")), 30 * 60)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 5, error: .transport("err")), 60 * 60)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 9, error: .transport("err")), 60 * 60)
+
+        // 已确认登出按 15 -> 30 -> 60 分钟低频退避并封顶。
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 1, error: .antigravitySignedOut), 15 * 60)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 2, error: .antigravitySignedOut), 30 * 60)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 3, error: .antigravitySignedOut), 60 * 60)
+        XCTAssertEqual(QuotaRefreshPolicy.failureCooldown(for: .antigravity, consecutiveFailures: 6, error: .antigravitySignedOut), 60 * 60)
+
+        // 其他共享 Provider 行为不受影响。
+        for app in QuotaApp.allCases where app != .antigravity {
+            XCTAssertNil(QuotaRefreshPolicy.failureCooldown(for: app, consecutiveFailures: 1), "\(app)")
+            XCTAssertNil(QuotaRefreshPolicy.failureCooldown(for: app, consecutiveFailures: 5, error: .transport("err")), "\(app)")
+        }
+    }
+
+    func testWakeClearsOnlyTransientCooldownAfterMinElapsed() {
+        var state = QuotaRefreshState()
+        state.failureCooldownUntil = now.addingTimeInterval(30 * 60)
+        state.lastAttemptAt = now.addingTimeInterval(-120)
+        XCTAssertTrue(QuotaRefreshGate.shouldClearTransientCooldownOnWake(state: state, now: now))
+
+        // 刚尝试过（<60s）不解除，避免快速唤醒风暴。
+        state.lastAttemptAt = now.addingTimeInterval(-30)
+        XCTAssertFalse(QuotaRefreshGate.shouldClearTransientCooldownOnWake(state: state, now: now))
+
+        // 已确认登出、429 退避、在途请求均不解除。
+        state.lastAttemptAt = now.addingTimeInterval(-120)
+        state.lastErrorIsSignedOut = true
+        XCTAssertFalse(QuotaRefreshGate.shouldClearTransientCooldownOnWake(state: state, now: now))
+
+        state.lastErrorIsSignedOut = false
+        state.backoffUntil = now.addingTimeInterval(300)
+        XCTAssertFalse(QuotaRefreshGate.shouldClearTransientCooldownOnWake(state: state, now: now))
+
+        state.backoffUntil = nil
+        state.inFlight = true
+        XCTAssertFalse(QuotaRefreshGate.shouldClearTransientCooldownOnWake(state: state, now: now))
+    }
+
+    @MainActor
+    func testAppStateAntigravityPreservesCacheOnFailureAndRecoversOnWakeCredentialChangeOrRefresh() async {
+        let appState = AppState()
+        let accountV1 = AntigravityAccount(
+            email: "user@example.com",
+            accessToken: "tok-1",
+            refreshToken: "ref-1",
+            expiryDate: Date().addingTimeInterval(3600),
+            credentialSignature: "sig-1",
+            source: .keychain
+        )
+        let accountV2 = AntigravityAccount(
+            email: "user@example.com",
+            accessToken: "tok-2",
+            refreshToken: "ref-1",
+            expiryDate: Date().addingTimeInterval(3600),
+            credentialSignature: "sig-2",
+            source: .keychain
+        )
+        let initialSnapshot = QuotaSnapshot(
+            app: .antigravity,
+            primaryLimit: QuotaLimit(
+                id: "gemini-5h",
+                kind: .fiveHour,
+                displayName: "Gemini 5H",
+                window: QuotaWindow(usedPercent: 26, resetsAt: Date().addingTimeInterval(7200), windowSeconds: 5 * 3600),
+                isActive: nil
+            ),
+            secondaryLimit: QuotaLimit(
+                id: "gemini-weekly",
+                kind: .weekly,
+                displayName: "Gemini WK",
+                window: QuotaWindow(usedPercent: 52.2, resetsAt: Date().addingTimeInterval(86400 * 3), windowSeconds: 7 * 24 * 3600),
+                isActive: nil
+            ),
+            planType: nil,
+            fetchedAt: Date().addingTimeInterval(-600)
+        )
+
+        appState.applyAntigravityCredentialReload(accountV1)
+        appState.applyAntigravityQuotaResult(.success(initialSnapshot), for: accountV1, alertEntryVersion: 0, alertSettingsVersion: 0)
+        XCTAssertEqual(appState.antigravityQuota?.primaryWindow?.remainingPercent ?? 0, 74, accuracy: 0.01)
+        XCTAssertEqual(appState.antigravityQuota?.weeklyLimit?.window.remainingPercent ?? 0, 47.8, accuracy: 0.01)
+        XCTAssertNil(appState.antigravityQuotaError)
+
+        // 1. 临时网络失败：保留已有 5h / 周额度缓存，清晰标记错误与网络状态，并进入 2 分钟冷却。
+        appState.applyAntigravityQuotaResult(.failure(.network(.cannotConnect)), for: accountV1, alertEntryVersion: 0, alertSettingsVersion: 0)
+        XCTAssertEqual(appState.antigravityQuota?.primaryWindow?.remainingPercent ?? 0, 74, accuracy: 0.01)
+        XCTAssertEqual(appState.antigravityQuota?.weeklyLimit?.window.remainingPercent ?? 0, 47.8, accuracy: 0.01)
+        XCTAssertNotNil(appState.antigravityQuotaError)
+        XCTAssertTrue(appState.antigravityRefreshState.lastErrorIsNetwork)
+        XCTAssertFalse(appState.antigravityRefreshState.lastErrorIsSignedOut)
+        XCTAssertEqual(appState.antigravityRefreshState.consecutiveFailures, 1)
+        XCTAssertNotNil(appState.antigravityRefreshState.failureCooldownUntil)
+
+        // 2. 睡眠唤醒（距上次尝试 >60s）解除临时失败冷却。
+        appState.antigravityRefreshState.lastAttemptAt = Date().addingTimeInterval(-120)
+        await appState.prepareForSystemWake()
+        XCTAssertNil(appState.antigravityRefreshState.failureCooldownUntil)
+
+        // 3. 真实登出标记 lastErrorIsSignedOut 并保留缓存；同一账号凭据更新后解除冷却且保留缓存。
+        appState.applyAntigravityQuotaResult(.signedOut, for: accountV1, alertEntryVersion: 0, alertSettingsVersion: 0)
+        XCTAssertTrue(appState.antigravityRefreshState.lastErrorIsSignedOut)
+        XCTAssertNotNil(appState.antigravityRefreshState.failureCooldownUntil)
+        XCTAssertNotNil(appState.antigravityQuota)
+
+        appState.applyAntigravityCredentialReload(accountV2)
+        XCTAssertNil(appState.antigravityRefreshState.failureCooldownUntil)
+        XCTAssertEqual(appState.antigravityRefreshState.consecutiveFailures, 0)
+        XCTAssertFalse(appState.antigravityRefreshState.lastErrorIsSignedOut)
+        XCTAssertNotNil(appState.antigravityQuota, "same-account token rotation must keep cached quota")
+        appState.applyAntigravityQuotaResult(.signedOut, for: accountV1, alertEntryVersion: 0, alertSettingsVersion: 0)
+        XCTAssertFalse(appState.antigravityRefreshState.lastErrorIsSignedOut)
+        XCTAssertNil(appState.antigravityRefreshState.failureCooldownUntil)
+
+        // 4. 在途刷新期间同一账号 token 轮换（accountV1 -> accountV2），成功结果不应被静默丢弃。
+        let recoveredSnapshot = QuotaSnapshot(
+            app: .antigravity,
+            primaryLimit: QuotaLimit(
+                id: "gemini-5h",
+                kind: .fiveHour,
+                displayName: "Gemini 5H",
+                window: QuotaWindow(usedPercent: 20, resetsAt: Date().addingTimeInterval(7200), windowSeconds: 5 * 3600),
+                isActive: nil
+            ),
+            secondaryLimit: QuotaLimit(
+                id: "gemini-weekly",
+                kind: .weekly,
+                displayName: "Gemini WK",
+                window: QuotaWindow(usedPercent: 40, resetsAt: Date().addingTimeInterval(86400 * 3), windowSeconds: 7 * 24 * 3600),
+                isActive: nil
+            ),
+            planType: nil,
+            fetchedAt: Date()
+        )
+        appState.applyAntigravityQuotaResult(.success(recoveredSnapshot), for: accountV1, alertEntryVersion: 0, alertSettingsVersion: 0)
+        XCTAssertNil(appState.antigravityQuotaError)
+        XCTAssertEqual(appState.antigravityQuota?.primaryWindow?.remainingPercent ?? 0, 80, accuracy: 0.01)
+        XCTAssertEqual(appState.antigravityQuota?.weeklyLimit?.window.remainingPercent ?? 0, 60, accuracy: 0.01)
+
+        // 5. 429 限流退避不会被睡眠唤醒或凭据变化绕过，同时保留已有快照。
+        appState.applyAntigravityQuotaResult(.failure(.http(429, "rate limited")), for: accountV2, alertEntryVersion: 0, alertSettingsVersion: 0)
+        let backoffUntil = try? XCTUnwrap(appState.antigravityRefreshState.backoffUntil)
+        XCTAssertNotNil(backoffUntil)
+        XCTAssertEqual(appState.antigravityQuota?.primaryWindow?.remainingPercent ?? 0, 80, accuracy: 0.01)
+        appState.antigravityRefreshState.lastAttemptAt = Date().addingTimeInterval(-120)
+        await appState.prepareForSystemWake()
+        XCTAssertEqual(appState.antigravityRefreshState.backoffUntil, backoffUntil)
+        appState.applyAntigravityCredentialReload(accountV1)
+        XCTAssertEqual(appState.antigravityRefreshState.backoffUntil, backoffUntil)
+    }
 }

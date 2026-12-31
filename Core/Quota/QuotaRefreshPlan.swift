@@ -79,6 +79,28 @@ nonisolated enum QuotaRefreshGate {
         }
         return .start
     }
+
+    /// 系统唤醒或解锁恢复可见后，是否应解除临时非 429 失败冷却以便尽快自动恢复。
+    /// 429 退避、已确认登录失效、在途请求以及刚刚尝试过的失败（避免快速唤醒风暴）均不解除。
+    static func shouldClearTransientCooldownOnWake(
+        state: QuotaRefreshState,
+        now: Date,
+        minElapsedSinceAttempt: TimeInterval = 60
+    ) -> Bool {
+        guard state.failureCooldownUntil != nil,
+              !state.inFlight,
+              !state.lastErrorIsSignedOut
+        else { return false }
+        if let backoffUntil = state.backoffUntil, backoffUntil > now {
+            return false
+        }
+        if let lastAttemptAt = state.lastAttemptAt,
+           now.timeIntervalSince(lastAttemptAt) < minElapsedSinceAttempt
+        {
+            return false
+        }
+        return true
+    }
 }
 
 /// 各额度服务刷新状态机里真正不同的部分，集中在这里，参数化后的 `AppState` 按 `QuotaApp` 查表。
@@ -96,13 +118,23 @@ nonisolated enum QuotaRefreshPolicy {
     }
 
     /// 连续非 429 失败后定时刷新的冷却时长；nil 表示不冷却（沿用原行为）。
-    /// Antigravity 失败时按 15 → 30 → 60 分钟递增，避免重复拉起失败的 agy 子进程。
-    static func failureCooldown(for app: QuotaApp, consecutiveFailures: Int) -> TimeInterval? {
+    /// Antigravity 临时失败按 2 → 5 → 15 → 30 → 60 分钟有限退避，兼顾唤醒/重启后快速自愈与防重试风暴；
+    /// 已确认登录失效按 15 → 30 → 60 分钟低频退避复探，不再永久锁死。
+    static func failureCooldown(
+        for app: QuotaApp,
+        consecutiveFailures: Int,
+        error: QuotaError? = nil
+    ) -> TimeInterval? {
         switch app {
         case .antigravity:
             guard consecutiveFailures > 0 else { return nil }
-            let exponent = Double(min(consecutiveFailures - 1, 2))
-            return min(15 * 60 * pow(2, exponent), 60 * 60)
+            let minutes: [Int]
+            if case .antigravitySignedOut = error {
+                minutes = [15, 30, 60]
+            } else {
+                minutes = [2, 5, 15, 30, 60]
+            }
+            return TimeInterval(minutes[min(consecutiveFailures - 1, minutes.count - 1)]) * 60
         case .codex, .claude, .cursor, .commandCode, .opencodeGo: return nil
         }
     }

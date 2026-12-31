@@ -173,6 +173,8 @@ nonisolated struct QuotaRefreshState: Sendable, Equatable {
     /// 让 header 能判断"所有服务都败在网络上"并说"网络不可用",而不是笼统的"刷新失败"。
     /// 与 `lastError` 同生共死:`markQuotaFailure` / `markImportedCodexFailure` 设值,`storeQuota` / `storeImportedCodex` 清零。
     var lastErrorIsNetwork: Bool = false
+    /// 最近一次失败是否为确认后的登录失效（用于区分唤醒时可立刻复试的临时失败与已确认登出）。
+    var lastErrorIsSignedOut: Bool = false
     var inFlight: Bool = false
     var source: QuotaSnapshotSource?
     /// 连续的非 429 失败次数与定时刷新冷却截止时间，见 `QuotaRefreshPolicy.failureCooldown`。
